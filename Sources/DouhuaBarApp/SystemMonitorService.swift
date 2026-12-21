@@ -1,0 +1,594 @@
+import AppKit
+import CoreAudio
+import CoreGraphics
+import IOKit.ps
+import DouhuaBarCore
+
+/// Observes system context changes (battery, appearance, displays, mic, screen sharing, frontmost app, sleep/wake)
+/// with 2-phase hardware topology debounce (300ms + 1200ms) and hover/scroll triggers.
+@MainActor
+final class SystemMonitorService {
+    var onContextChanged: ((SystemContextSnapshot) -> Void)?
+    var onMenuBarHoverTriggered: ((NSPoint) -> Void)?
+    var onMenuBarScrollTriggered: ((_ deltaY: CGFloat, _ location: NSPoint) -> Void)?
+    var onMenuBarOptionRightClick: ((NSPoint) -> Void)?
+    var onWakeOrSpaceChanged: (() -> Void)?
+    var onMenuBarOwningAppLayoutSettled: (() -> Void)?
+    var onApplicationWillLaunch: ((NSRunningApplication) -> Void)?
+    var onApplicationLaunched: ((NSRunningApplication) -> Void)?
+    var onApplicationTerminated: ((_ pid: Int32, _ bundleID: String?) -> Void)?
+    var onMenuBarWindowListChanged: (() -> Void)?
+    var mainToggleFrameProvider: (() -> CGRect?)?
+
+    private(set) var currentContext: SystemContextSnapshot = SystemContextSnapshot()
+
+    private var hoverEnabled: Bool = false
+    private var hoverDelayMs: Int = 350
+    private var scrollEnabled: Bool = true
+    private var quickHideGesture: MenuBarQuickHideModifier = .optionRightClick
+    private var needsBatteryCheck: Bool = false
+    private var needsMicCheck: Bool = false
+    private var needsScreenSharingCheck: Bool = false
+    private var hideMainStatusIcon: Bool = false
+    private var installedQuickHideGesture: MenuBarQuickHideModifier?
+
+    private var needsContextPolling: Bool {
+        needsBatteryCheck || needsMicCheck || needsScreenSharingCheck
+    }
+
+    private var globalMouseMonitor: Any?
+    private var globalScrollMonitor: Any?
+    private var globalOptionRightClickMonitor: Any?
+    private var hoverWorkItem: DispatchWorkItem?
+    private var topologyDebounceTask: Task<Void, Never>?
+    private var lastHoverTriggerTime: Date = .distantPast
+    private var lastDismissCooldownTime: Date = .distantPast
+    private var lastScrollTriggerTime: Date = .distantPast
+    private var pollingTimer: Timer?
+    private var windowWatchTimer: Timer?
+    private var runningAppsObservation: NSKeyValueObservation?
+    private var knownRunningPIDs: Set<Int32> = []
+    private var notifiedLaunchPIDs: Set<Int32> = []
+    private var lastMenuBarWindowSignature: [UInt32] = []
+    private var observers: [NSObjectProtocol] = []
+
+    private let conferencingBundleIDs: Set<String> = [
+        "us.zoom.xos",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.tencent.meeting",
+        "com.electron.lark",
+        "com.bytedance.feishu",
+        "com.obsproject.obs-studio",
+        "com.cisco.webexmeetingsapp"
+    ]
+
+    func start(
+        hoverEnabled: Bool,
+        hoverDelayMs: Int,
+        scrollEnabled: Bool,
+        quickHideGesture: MenuBarQuickHideModifier = .optionRightClick,
+        needsBatteryCheck: Bool = false,
+        needsMicCheck: Bool = false,
+        needsScreenSharingCheck: Bool = false,
+        hideMainStatusIcon: Bool = false
+    ) {
+        self.hoverEnabled = hoverEnabled
+        self.hoverDelayMs = hoverDelayMs
+        self.scrollEnabled = scrollEnabled
+        self.quickHideGesture = quickHideGesture
+        self.needsBatteryCheck = needsBatteryCheck
+        self.needsMicCheck = needsMicCheck
+        self.needsScreenSharingCheck = needsScreenSharingCheck
+        self.hideMainStatusIcon = hideMainStatusIcon
+
+        currentContext = captureCurrentContext()
+        setupSystemNotifications()
+        reconcileEventMonitors()
+        reconcilePollingTimer()
+    }
+
+    func updateInteractionSettings(
+        hoverEnabled: Bool,
+        hoverDelayMs: Int,
+        scrollEnabled: Bool,
+        quickHideGesture: MenuBarQuickHideModifier = .optionRightClick,
+        needsBatteryCheck: Bool = false,
+        needsMicCheck: Bool = false,
+        needsScreenSharingCheck: Bool = false,
+        hideMainStatusIcon: Bool = false
+    ) {
+        self.hoverEnabled = hoverEnabled
+        self.hoverDelayMs = hoverDelayMs
+        self.scrollEnabled = scrollEnabled
+        self.quickHideGesture = quickHideGesture
+        self.needsBatteryCheck = needsBatteryCheck
+        self.needsMicCheck = needsMicCheck
+        self.needsScreenSharingCheck = needsScreenSharingCheck
+        self.hideMainStatusIcon = hideMainStatusIcon
+        reconcileEventMonitors()
+        reconcilePollingTimer()
+    }
+
+    func stop() {
+        hoverWorkItem?.cancel()
+        hoverWorkItem = nil
+        topologyDebounceTask?.cancel()
+        topologyDebounceTask = nil
+        pollingTimer?.invalidate()
+        pollingTimer = nil
+        windowWatchTimer?.invalidate()
+        windowWatchTimer = nil
+        runningAppsObservation?.invalidate()
+        runningAppsObservation = nil
+        knownRunningPIDs.removeAll()
+        notifiedLaunchPIDs.removeAll()
+        lastMenuBarWindowSignature.removeAll()
+        if let m = globalMouseMonitor {
+            NSEvent.removeMonitor(m)
+            globalMouseMonitor = nil
+        }
+        if let s = globalScrollMonitor {
+            NSEvent.removeMonitor(s)
+            globalScrollMonitor = nil
+        }
+        if let r = globalOptionRightClickMonitor {
+            NSEvent.removeMonitor(r)
+            globalOptionRightClickMonitor = nil
+        }
+        installedQuickHideGesture = nil
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        observers.removeAll()
+    }
+
+    func captureCurrentContext() -> SystemContextSnapshot {
+        let onBattery = needsBatteryCheck ? detectBatteryPower() : false
+        let isDark = detectDarkMode()
+        let screens = NSScreen.screens
+        let hasBuiltIn = screens.contains { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return false
+            }
+            return CGDisplayIsBuiltin(CGDirectDisplayID(num.uint32Value)) != 0
+        }
+        // Only query CoreAudio when an enabled trigger actually depends on microphone activity;
+        // touching AudioObjectGetPropertyData once permanently attaches HALC_ProxyIOContext.
+        let micActive = needsMicCheck ? detectMicrophoneActive() : false
+        let front = NSWorkspace.shared.frontmostApplication
+        let screenSharing = needsScreenSharingCheck ? detectScreenSharingActive(frontmost: front) : false
+        return SystemContextSnapshot(
+            isOnBattery: onBattery,
+            isDarkMode: isDark,
+            screenCount: screens.count,
+            hasBuiltInDisplay: hasBuiltIn,
+            isMicrophoneActive: micActive,
+            isScreenSharingActive: screenSharing,
+            frontmostBundleIdentifier: front?.bundleIdentifier,
+            frontmostAppName: front?.localizedName
+        )
+    }
+
+    private func refreshAndNotifyContext() {
+        let updated = captureCurrentContext()
+        if updated != currentContext {
+            currentContext = updated
+            onContextChanged?(updated)
+        }
+    }
+
+    private func scheduleTwoPhaseTopologySettle() {
+        topologyDebounceTask?.cancel()
+        topologyDebounceTask = Task { @MainActor [weak self] in
+            // Phase 1: 300ms fast alignment
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.refreshAndNotifyContext()
+            self?.onWakeOrSpaceChanged?()
+
+            // Phase 2: 1200ms late settle for slow launching apps after dock/wake
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self?.onWakeOrSpaceChanged?()
+        }
+    }
+
+    private func setupSystemNotifications() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let frontApp = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.needsContextPolling {
+                        self.refreshAndNotifyContext()
+                    } else {
+                        let resolved = frontApp ?? NSWorkspace.shared.frontmostApplication
+                        var updated = self.currentContext
+                        updated.frontmostBundleIdentifier = resolved?.bundleIdentifier
+                        updated.frontmostAppName = resolved?.localizedName
+                        if updated != self.currentContext {
+                            self.currentContext = updated
+                            self.onContextChanged?(updated)
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(180))
+                    self.onMenuBarOwningAppLayoutSettled?()
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.scheduleTwoPhaseTopologySettle()
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.onWakeOrSpaceChanged?()
+                }
+            }
+        )
+
+        observers.append(
+            NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.scheduleTwoPhaseTopologySettle()
+                }
+            }
+        )
+
+        observers.append(
+            DistributedNotificationCenter.default().addObserver(
+                forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.refreshAndNotifyContext() }
+            }
+        )
+
+        // Ice-inspired real-time process & menu bar status-item change monitoring:
+        // tracks both regular launches/terminations and background LSUIElement menu bar agents.
+        knownRunningPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+        notifiedLaunchPIDs = knownRunningPIDs
+        if !NativeAssessmentHidingService.isAvailable {
+            lastMenuBarWindowSignature = Self.currentMenuBarWindowIDs()
+        }
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.willLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                Task { @MainActor [weak self] in
+                    self?.onApplicationWillLaunch?(app)
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                let pid = app.processIdentifier
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.knownRunningPIDs.insert(pid)
+                    if self.notifiedLaunchPIDs.insert(pid).inserted {
+                        self.onApplicationLaunched?(app)
+                    }
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                let pid = app.processIdentifier
+                let bid = app.bundleIdentifier
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.knownRunningPIDs.remove(pid)
+                    self.notifiedLaunchPIDs.remove(pid)
+                    self.onApplicationTerminated?(pid, bid)
+                }
+            }
+        )
+
+        runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] workspace, _ in
+            let currentApps = workspace.runningApplications
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let currentPIDs = Set(currentApps.map(\.processIdentifier))
+                let addedPIDs = currentPIDs.subtracting(self.knownRunningPIDs)
+                let removedPIDs = self.knownRunningPIDs.subtracting(currentPIDs)
+                self.knownRunningPIDs = currentPIDs
+
+                for pid in addedPIDs {
+                    if self.notifiedLaunchPIDs.insert(pid).inserted,
+                       let app = currentApps.first(where: { $0.processIdentifier == pid }) {
+                        self.onApplicationLaunched?(app)
+                    }
+                }
+                for pid in removedPIDs {
+                    self.notifiedLaunchPIDs.remove(pid)
+                    self.onApplicationTerminated?(pid, nil)
+                }
+            }
+        }
+
+        // Ultra-lightweight layer-25 CGWindowID diff watch (Ice cacheItemsIfNeeded pattern):
+        // needed only on legacy macOS where third-party status items still expose per-item layer-25 windows.
+        if !NativeAssessmentHidingService.isAvailable {
+            let watchTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let currentSig = Self.currentMenuBarWindowIDs()
+                    if currentSig != self.lastMenuBarWindowSignature {
+                        self.lastMenuBarWindowSignature = currentSig
+                        self.onMenuBarWindowListChanged?()
+                    }
+                }
+            }
+            watchTimer.tolerance = 1.5
+            windowWatchTimer = watchTimer
+        }
+    }
+
+    private func reconcilePollingTimer() {
+        if needsContextPolling {
+            guard pollingTimer == nil else { return }
+            let contextTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshAndNotifyContext() }
+            }
+            contextTimer.tolerance = 5.0
+            pollingTimer = contextTimer
+        } else {
+            pollingTimer?.invalidate()
+            pollingTimer = nil
+        }
+    }
+
+    private static func currentMenuBarWindowIDs() -> [UInt32] {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let serverIDs = MenuBarCatalogService.windowServerMenuBarWindowIDs()
+        let raw = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        var ids = serverIDs
+        for dict in raw {
+            guard let layer = (dict[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 25 || layer == 101 else { continue }
+            guard let pid = (dict[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != myPID else { continue }
+            guard let winNum = (dict[kCGWindowNumber as String] as? NSNumber)?.uint32Value, winNum > 0 else { continue }
+            guard let boundsDict = dict[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width > 1.5, bounds.height > 4, bounds.width <= 520, bounds.height <= 68 else { continue }
+            ids.insert(winNum)
+        }
+        return ids.sorted()
+    }
+
+    private func reconcileEventMonitors() {
+        if hoverEnabled {
+            if globalMouseMonitor == nil {
+                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                    let mouseLoc = NSEvent.mouseLocation
+                    let inTopBand = Self.isPointInTopMenuStripBand(mouseLoc)
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if inTopBand {
+                                self.handleGlobalMouseMoved()
+                            } else if self.hoverWorkItem != nil {
+                                self.hoverWorkItem?.cancel()
+                                self.hoverWorkItem = nil
+                            }
+                        }
+                    } else if inTopBand {
+                        Task { @MainActor [weak self] in
+                            self?.handleGlobalMouseMoved()
+                        }
+                    }
+                }
+            }
+        } else {
+            hoverWorkItem?.cancel()
+            hoverWorkItem = nil
+            if let m = globalMouseMonitor {
+                NSEvent.removeMonitor(m)
+                globalMouseMonitor = nil
+            }
+        }
+
+        if scrollEnabled {
+            if globalScrollMonitor == nil {
+                globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+                    let delta = event.scrollingDeltaY
+                    guard abs(delta) > 6.0 else { return }
+                    let mouseLoc = NSEvent.mouseLocation
+                    guard Self.isPointInTopMenuStripBand(mouseLoc) else { return }
+                    Task { @MainActor [weak self] in
+                        self?.handleGlobalScroll(deltaY: delta)
+                    }
+                }
+            }
+        } else if let s = globalScrollMonitor {
+            NSEvent.removeMonitor(s)
+            globalScrollMonitor = nil
+        }
+
+        if quickHideGesture.isEnabled {
+            if globalOptionRightClickMonitor == nil || installedQuickHideGesture != quickHideGesture {
+                if let r = globalOptionRightClickMonitor {
+                    NSEvent.removeMonitor(r)
+                    globalOptionRightClickMonitor = nil
+                }
+                let activeGesture = quickHideGesture
+                installedQuickHideGesture = activeGesture
+                globalOptionRightClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] event in
+                    let flags = event.modifierFlags
+                    guard activeGesture.matches(
+                        command: flags.contains(.command),
+                        option: flags.contains(.option),
+                        control: flags.contains(.control),
+                        shift: flags.contains(.shift)
+                    ) else {
+                        return
+                    }
+                    let loc = NSEvent.mouseLocation
+                    guard Self.isPointInTopMenuStripBand(loc) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isPointInRightMenuBarArea(loc) else { return }
+                        self.onMenuBarOptionRightClick?(loc)
+                    }
+                }
+            }
+        } else {
+            if let r = globalOptionRightClickMonitor {
+                NSEvent.removeMonitor(r)
+                globalOptionRightClickMonitor = nil
+            }
+            installedQuickHideGesture = nil
+        }
+    }
+
+    private nonisolated static func isPointInTopMenuStripBand(_ point: NSPoint) -> Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                NSScreen.screens.contains { screen in
+                    point.x >= screen.frame.minX
+                        && point.x <= screen.frame.maxX
+                        && point.y >= screen.frame.maxY - 48.0
+                        && point.y <= screen.frame.maxY
+                }
+            }
+        }
+        return true
+    }
+
+    func recordManualDismiss() {
+        hoverWorkItem?.cancel()
+        hoverWorkItem = nil
+        lastDismissCooldownTime = Date()
+    }
+
+    private func handleGlobalMouseMoved() {
+        guard hoverEnabled else { return }
+        let mouseLoc = NSEvent.mouseLocation
+        guard isPointNearHoverTarget(mouseLoc) else {
+            hoverWorkItem?.cancel()
+            hoverWorkItem = nil
+            return
+        }
+
+        let now = Date()
+        guard now.timeIntervalSince(lastHoverTriggerTime) > 3.5,
+              now.timeIntervalSince(lastDismissCooldownTime) > 2.5 else { return }
+        hoverWorkItem?.cancel()
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let latestLoc = NSEvent.mouseLocation
+            guard self.isPointNearHoverTarget(latestLoc) else { return }
+            self.lastHoverTriggerTime = Date()
+            self.onMenuBarHoverTriggered?(latestLoc)
+        }
+        hoverWorkItem = work
+        let delay = Double(max(220, hoverDelayMs)) / 1000.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func handleGlobalScroll(deltaY: CGFloat) {
+        guard scrollEnabled, abs(deltaY) > 6.0 else { return }
+        let mouseLoc = NSEvent.mouseLocation
+        guard isPointInRightMenuBarArea(mouseLoc) else { return }
+        guard Date().timeIntervalSince(lastScrollTriggerTime) > 0.6 else { return }
+
+        lastScrollTriggerTime = Date()
+        onMenuBarScrollTriggered?(deltaY, mouseLoc)
+    }
+
+    /// Hover trigger fires within ±42pt around Douhua Bar's own status icon (or the right status-item zone
+    /// excluding Clock/ControlCenter when the main status icon is hidden).
+    private func isPointNearHoverTarget(_ point: NSPoint) -> Bool {
+        guard isPointInRightMenuBarArea(point) else { return false }
+        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, anchor.minX > 40 {
+            return point.x >= anchor.minX - 42 && point.x <= anchor.maxX + 42
+        }
+        if hideMainStatusIcon,
+           let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main {
+            let minX = max(screen.frame.midX, screen.frame.maxX - 420.0)
+            let maxX = screen.frame.maxX - 185.0
+            return point.x >= minX && point.x <= maxX
+        }
+        return false
+    }
+
+    private func isPointInRightMenuBarArea(_ point: NSPoint) -> Bool {
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main else {
+            return false
+        }
+        let menuBarHeight = max(24.0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let inVerticalBand = point.y >= screen.frame.maxY - menuBarHeight && point.y <= screen.frame.maxY
+        let inRightHalf = point.x >= screen.frame.midX - 40
+        return inVerticalBand && inRightHalf
+    }
+
+    private func detectBatteryPower() -> Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+            return false
+        }
+        for ps in sources {
+            if let desc = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any],
+               let state = desc[kIOPSPowerSourceStateKey as String] as? String {
+                if state == kIOPSBatteryPowerValue {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func detectDarkMode() -> Bool {
+        let appearance = NSApp.effectiveAppearance
+        let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua
+    }
+
+    private func detectMicrophoneActive() -> Bool {
+        var defaultDeviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let err1 = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &defaultDeviceID)
+        guard err1 == noErr, defaultDeviceID != 0 else { return false }
+
+        var isRunning: UInt32 = 0
+        var runSize = UInt32(MemoryLayout<UInt32>.size)
+        var runAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let err2 = AudioObjectGetPropertyData(defaultDeviceID, &runAddr, 0, nil, &runSize, &isRunning)
+        return err2 == noErr && isRunning != 0
+    }
+
+    private func detectScreenSharingActive(frontmost: NSRunningApplication?) -> Bool {
+        if let bid = frontmost?.bundleIdentifier, conferencingBundleIDs.contains(bid) {
+            return true
+        }
+        return NSWorkspace.shared.runningApplications.contains {
+            guard let bid = $0.bundleIdentifier else { return false }
+            return bid == "com.apple.screencaptureui" || bid == "com.apple.Keynote"
+        }
+    }
+}

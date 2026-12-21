@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+EXEC_NAME="DouhuaBar"
+APP_DISPLAY_NAME="Douhua Bar"
+BUILD_DIR="$ROOT_DIR/build"
+APP_BUNDLE="$BUILD_DIR/$APP_DISPLAY_NAME.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+cd "$ROOT_DIR"
+
+if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
+
+SWIFT_FLAGS=()
+if [[ "${BARFLOW_DISABLE_SANDBOX:-0}" == "1" || "${DOUHUABAR_DISABLE_SANDBOX:-0}" == "1" ]]; then
+    SWIFT_FLAGS+=(--disable-sandbox)
+fi
+
+echo "▶ Building $APP_DISPLAY_NAME (release)..."
+swift build -c release ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
+
+BIN_PATH="$(swift build -c release ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"} --show-bin-path)/$EXEC_NAME"
+if [[ ! -f "$BIN_PATH" ]]; then
+    echo "✘ Binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+echo "▶ Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$CONTENTS_DIR/SharedSupport/bin"
+
+cp "$BIN_PATH" "$MACOS_DIR/$EXEC_NAME"
+chmod +x "$MACOS_DIR/$EXEC_NAME"
+cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+# Install lightweight douhua CLI helper (PRD §4.2)
+cat > "$CONTENTS_DIR/SharedSupport/bin/douhua" << 'CLI_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG="$HOME/Library/Application Support/DouhuaBar/config.v1.json"
+case "${1:-}" in
+  toggle) open "douhuabar://toggle" ;;
+  collapse) open "douhuabar://collapse" ;;
+  expand) open "douhuabar://expand" ;;
+  focus)
+    STATE="${2:-toggle}"
+    open "douhuabar://focus?state=$STATE"
+    ;;
+  organize) open "douhuabar://organize" ;;
+  command) open "douhuabar://command" ;;
+  settings) open "douhuabar://settings" ;;
+  closewindows) open "douhuabar://closewindows" ;;
+  reset) open "douhuabar://reset" ;;
+  diagnostics)
+    ACTION="${2:-export}"
+    open "douhuabar://diagnostics?action=$ACTION"
+    ;;
+  quit) open "douhuabar://quit" ;;
+  preset)
+    shift
+    NAME="${1:-}"
+    if [[ "$NAME" == "switch" ]]; then shift; NAME="${1:-}"; fi
+    open "douhuabar://preset?name=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$NAME")"
+    ;;
+  notify)
+    shift
+    QUERY=$(python3 - "$@" << 'PY_EOF'
+import sys, urllib.parse
+args = sys.argv[1:]
+params = {}
+i = 0
+while i < len(args):
+    k = args[i]
+    if k.startswith("--") and i + 1 < len(args):
+        key = "focusBundle" if k == "--focus-bundle" else k[2:]
+        params[key] = args[i + 1]
+        i += 2
+    else:
+        i += 1
+print(urllib.parse.urlencode(params))
+PY_EOF
+)
+    open "douhuabar://notify?$QUERY"
+    ;;
+  export)
+    cat "$CFG"
+    ;;
+  *)
+    echo "Usage: douhua {toggle|collapse|expand|focus [on|off|toggle]|organize|command|settings|closewindows|reset|diagnostics [start|stop|clear|open|export]|quit|preset <name>|notify [--id ...] [--source ...] [--state ...] [--title ...]|export}"
+    exit 1
+    ;;
+esac
+CLI_EOF
+chmod +x "$CONTENTS_DIR/SharedSupport/bin/douhua"
+
+# Create .lproj bundles for Simplified Chinese, Japanese, and English macOS system integration
+mkdir -p "$RESOURCES_DIR/zh-Hans.lproj" "$RESOURCES_DIR/ja.lproj" "$RESOURCES_DIR/en.lproj"
+cat > "$RESOURCES_DIR/zh-Hans.lproj/InfoPlist.strings" << 'LPROJ_EOF'
+"CFBundleDisplayName" = "Douhua Bar";
+"CFBundleName" = "Douhua Bar";
+"NSAccessibilityUsageDescription" = "Douhua Bar 需要辅助功能权限以识别状态栏图标、通过键盘触发菜单并自动整理图标位置。";
+"NSScreenCaptureUsageDescription" = "可选权限：用于截取菜单栏图标的实时图像预览，以便在整理台和 Douhua 栏中直观呈现。";
+LPROJ_EOF
+cat > "$RESOURCES_DIR/ja.lproj/InfoPlist.strings" << 'LPROJ_EOF'
+"CFBundleDisplayName" = "Douhua Bar";
+"CFBundleName" = "Douhua Bar";
+"NSAccessibilityUsageDescription" = "Douhua Bar はメニューバー項目の識別、キーボード起動、およびアイコンの自動並べ替えのためにアクセシビリティ権限を必要とします。";
+"NSScreenCaptureUsageDescription" = "任意権限：メニューバーアイコンのリアルタイムプレビュー取得に使用されます。";
+LPROJ_EOF
+cat > "$RESOURCES_DIR/en.lproj/InfoPlist.strings" << 'LPROJ_EOF'
+"CFBundleDisplayName" = "Douhua Bar";
+"CFBundleName" = "Douhua Bar";
+"NSAccessibilityUsageDescription" = "Douhua Bar uses Accessibility to identify menu bar items, activate them via keyboard, and arrange items automatically.";
+"NSScreenCaptureUsageDescription" = "Optional: Captures live menu bar item previews for the Organizer and Douhua Bar.";
+LPROJ_EOF
+
+# Generate crisp macOS 27 Liquid Glass Douhua Bar AppIcon.icns directly via CoreGraphics + ICNS container
+swift - "$RESOURCES_DIR/AppIcon.icns" << 'SWIFT_EOF'
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+let dstURL = URL(fileURLWithPath: CommandLine.arguments[1])
+let baseSize = 1024
+let cs = CGColorSpaceCreateDeviceRGB()
+
+guard let ctx = CGContext(
+    data: nil,
+    width: baseSize,
+    height: baseSize,
+    bitsPerComponent: 8,
+    bytesPerRow: baseSize * 4,
+    space: cs,
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+) else { exit(1) }
+
+let cardRect = CGRect(x: 80, y: 80, width: 864, height: 864)
+let bgPath = CGPath(roundedRect: cardRect, cornerWidth: 205, cornerHeight: 205, transform: nil)
+ctx.saveGState()
+ctx.addPath(bgPath)
+ctx.clip()
+
+// Creamy warm-coral to indigo-glass macOS 27 gradient
+let colors = [
+    CGColor(red: 0.96, green: 0.42, blue: 0.54, alpha: 1.0),
+    CGColor(red: 0.43, green: 0.30, blue: 0.92, alpha: 1.0)
+] as CFArray
+if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: [0.0, 1.0]) {
+    ctx.drawLinearGradient(grad, start: CGPoint(x: 80, y: 944), end: CGPoint(x: 944, y: 80), options: [])
+}
+ctx.restoreGState()
+
+// Soft Liquid Glass bowl/capsule emblem representing Douhua Bar
+let outerPill = CGRect(x: 185, y: 392, width: 654, height: 240)
+let outerPath = CGPath(roundedRect: outerPill, cornerWidth: 120, cornerHeight: 120, transform: nil)
+ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.25))
+ctx.addPath(outerPath)
+ctx.fillPath()
+
+ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.55))
+ctx.setLineWidth(8)
+ctx.addPath(outerPath)
+ctx.strokePath()
+
+// Three crisp status bar pearls inside the glass capsule
+let dotRadius: CGFloat = 44
+for (i, x) in [342.0, 512.0, 682.0].enumerated() {
+    let alpha: CGFloat = (i == 2) ? 1.0 : 0.78
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: alpha))
+    ctx.fillEllipse(in: CGRect(x: x - dotRadius, y: 512 - dotRadius, width: dotRadius * 2, height: dotRadius * 2))
+}
+
+guard let baseImg = ctx.makeImage() else { exit(1) }
+
+func pngData(for image: CGImage, px: Int) -> Data? {
+    guard let scaledCtx = CGContext(
+        data: nil,
+        width: px,
+        height: px,
+        bitsPerComponent: 8,
+        bytesPerRow: px * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    scaledCtx.interpolationQuality = .high
+    scaledCtx.draw(image, in: CGRect(x: 0, y: 0, width: px, height: px))
+    guard let scaled = scaledCtx.makeImage() else { return nil }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, scaled, nil)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return data as Data
+}
+
+let chunks: [(String, Int)] = [
+    ("icp4", 16),
+    ("icp5", 32),
+    ("icp6", 64),
+    ("ic07", 128),
+    ("ic08", 256),
+    ("ic09", 512),
+    ("ic10", 1024)
+]
+
+var body = Data()
+for (tag, px) in chunks {
+    guard let png = pngData(for: baseImg, px: px) else { continue }
+    var len = UInt32(8 + png.count).bigEndian
+    body.append(tag.data(using: .ascii)!)
+    body.append(Data(bytes: &len, count: 4))
+    body.append(png)
+}
+
+var icns = Data("icns".utf8)
+var totalLen = UInt32(8 + body.count).bigEndian
+icns.append(Data(bytes: &totalLen, count: 4))
+icns.append(body)
+try icns.write(to: dstURL)
+SWIFT_EOF
+
+# Auto-detect a stable Code Signing identity so macOS TCC (Accessibility & Screen Recording)
+# preserves permissions across updates instead of invalidating on every ad-hoc rebuild.
+SIGN_IDENTITY="${DOUHUABAR_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    if printf '%s\n' "$IDENTITIES" | grep -q '"Douhua Bar Local Dev"'; then
+        SIGN_IDENTITY="Douhua Bar Local Dev"
+    elif printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
+        SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+    elif printf '%s\n' "$IDENTITIES" | grep -q '"Apple Development:'; then
+        SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+    fi
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "▶ Signing $APP_BUNDLE with stable identity: $SIGN_IDENTITY..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+else
+    echo "▶ Signing $APP_BUNDLE (ad-hoc — run scripts/setup_signing_cert.sh once for persistent macOS TCC permissions)..."
+    codesign --force --deep --sign - "$APP_BUNDLE"
+fi
+
+echo "✔ Built successfully: $APP_BUNDLE"
+echo "  You can run: open \"$APP_BUNDLE\""
