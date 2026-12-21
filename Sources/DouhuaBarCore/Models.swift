@@ -1755,6 +1755,125 @@ public enum GlyphArtifactValidator {
     }
 }
 
+/// Classifies macOS 27.3+ MenuBarAgent Live Activity pills (e.g. `AXVisualSupportAgent` / ActivityKit pills)
+/// and their expanded popover/sheet children so menu bar scanning, overflow protection, and snapshot capture
+/// never misinterpret expanded Live Activity UI as real menu bar status items.
+public enum MenuBarLiveActivityClassifier {
+    public static let defaultMenuBarMaxHeight: Double = 46.0
+    public static let defaultCompactPillMaxWidth: Double = 110.0
+
+    public static func isLiveActivityMetadata(subrole: String, identifier: String) -> Bool {
+        if subrole.caseInsensitiveCompare("AXLiveActivity") == .orderedSame {
+            return true
+        }
+        let idLower = identifier.lowercased()
+        return idLower.hasPrefix("live-activity")
+            || idLower.contains("liveactivity")
+            || idLower.contains("live_activity")
+    }
+
+    public static func isExpandedLiveActivityOrPopover(
+        role: String,
+        subrole: String,
+        identifier: String,
+        frame: CGRect,
+        menuBarMaxHeight: Double = defaultMenuBarMaxHeight,
+        compactPillMaxWidth: Double = defaultCompactPillMaxWidth
+    ) -> Bool {
+        let roleLower = role.lowercased()
+        let idLower = identifier.lowercased()
+        if roleLower == "axpopover" || roleLower == "axsheet" || idLower.contains("popover") {
+            return true
+        }
+        if isLiveActivityMetadata(subrole: subrole, identifier: identifier) {
+            if Double(frame.width) > compactPillMaxWidth || Double(frame.height) > menuBarMaxHeight {
+                return true
+            }
+        }
+        // Any child/container under MenuBarAgent positioned below the top menu bar band with popover-like height.
+        if Double(frame.minY) >= 38.0 && Double(frame.height) > menuBarMaxHeight {
+            return true
+        }
+        return false
+    }
+
+    public static func shouldSkipMenuBarAgentLeaf(
+        role: String,
+        subrole: String,
+        identifier: String,
+        title: String = "",
+        description: String = "",
+        frame: CGRect,
+        menuBarMaxHeight: Double = defaultMenuBarMaxHeight
+    ) -> Bool {
+        if isExpandedLiveActivityOrPopover(
+            role: role,
+            subrole: subrole,
+            identifier: identifier,
+            frame: frame,
+            menuBarMaxHeight: menuBarMaxHeight
+        ) {
+            return true
+        }
+        // Real MenuBarAgent status items (and the native `<<` overflow chevron AXButton)
+        // sit in the top menu bar band (y < 38, height <= 46).
+        if Double(frame.minY) >= 38.0 || Double(frame.height) > menuBarMaxHeight {
+            return true
+        }
+        if MenuBarOverflowDetector.isOverflowIndicatorMetadata(
+            identifier: identifier,
+            title: title,
+            description: description
+        ) {
+            return false
+        }
+        // Keep in-band AXButton elements so macOS 27.3's native overflow indicator button is never filtered out.
+        if role == "AXButton" {
+            return false
+        }
+        if !role.isEmpty
+            && role != "AXMenuBarItem"
+            && subrole != "AXMenuExtra"
+            && !isLiveActivityMetadata(subrole: subrole, identifier: identifier) {
+            return true
+        }
+        return false
+    }
+}
+
+/// Normalizes dynamic menu bar visual signatures so live telemetry counters (network speeds, CPU %,
+/// clock seconds) do not invalidate snapshot caches every few seconds, while real state/width changes still do.
+public enum MenuBarVisualSignatureNormalizer {
+    public static func normalizeDynamicNumbers(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var inNumber = false
+        for scalar in text.unicodeScalars {
+            if CharacterSet.decimalDigits.contains(scalar) {
+                if !inNumber {
+                    result.append("#")
+                    inNumber = true
+                }
+            } else if inNumber && (scalar == "." || scalar == "," || scalar == ":") {
+                // Absorb decimal separators and time colons inside numeric telemetry runs.
+                continue
+            } else {
+                inNumber = false
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    public static func normalizedSignature(title: String, description: String, width: Double) -> String {
+        let normTitle = normalizeDynamicNumbers(title)
+        let normDesc = normalizeDynamicNumbers(description)
+        let quantizedWidth = Int((width / 4.0).rounded()) * 4
+        return "\(normTitle)|\(normDesc)|\(quantizedWidth)"
+    }
+}
+
 /// Captures Bartender 7's `MenuBarSnapshotCaptureSafety` strip-capture rules for macOS 27.
 public enum MenuBarSnapshotCaptureSafety {
     public enum StripCaptureDecision: Equatable, Sendable {
@@ -1769,8 +1888,13 @@ public enum MenuBarSnapshotCaptureSafety {
         isOverflowExpanded: Bool,
         isAllExpandedForOrganizing: Bool,
         allowUncachedDuringOverflow: Bool,
-        allowTargetedCompatDuringExpandedOverflow: Bool = false
+        allowTargetedCompatDuringExpandedOverflow: Bool = false,
+        isLiveActivityExpanded: Bool = false,
+        isLiveActivityTransitioning: Bool = false
     ) -> StripCaptureDecision {
+        if isLiveActivityExpanded || isLiveActivityTransitioning {
+            return .blockAll
+        }
         if isOverflowExpanded {
             return allowTargetedCompatDuringExpandedOverflow ? .allowUncachedTargetedCompatOnly : .blockAll
         }

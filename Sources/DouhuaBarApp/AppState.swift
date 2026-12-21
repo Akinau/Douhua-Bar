@@ -145,6 +145,8 @@ final class AppState {
     private var lastKnownItemsByCanonicalKey: [String: MenuBarItemSnapshot] = [:]
     private var lastEvaluatedContext: SystemContextSnapshot?
     private var isSettingsWindowOpen: Bool = false
+    private var isSettingsMenuBarPreviewActive: Bool = true
+    var isSettingsWindowVisiblyOnScreenProvider: (() -> Bool)?
     private(set) var isOnboardingWindowOpen: Bool = false
     private var isHidingApplicationMenus: Bool = false
     private var isTemporarilyActivatingItem: Bool = false
@@ -204,6 +206,15 @@ final class AppState {
 
     private var isAnySnapshotUIOpen: Bool {
         isSettingsWindowOpen || isFloatingBarVisible || isCommandBarVisible
+    }
+
+    /// True only when a UI surface displaying live menu bar snapshots is actually visible on screen
+    /// (Menu Bar preview tab in a visible, non-occluded Settings window, or Floating Bar).
+    private var isLivePreviewVisiblyOpen: Bool {
+        let settingsPreviewVisible = isSettingsWindowOpen
+            && isSettingsMenuBarPreviewActive
+            && (isSettingsWindowVisiblyOnScreenProvider?() ?? true)
+        return settingsPreviewVisible || isFloatingBarVisible
     }
 
     private var hasActiveTemporaryActivationSession: Bool {
@@ -720,6 +731,10 @@ final class AppState {
             src.resume()
             signalSources.append(src)
         }
+    }
+
+    func setSettingsMenuBarPreviewActive(_ active: Bool) {
+        isSettingsMenuBarPreviewActive = active
     }
 
     func setSettingsWindowOpen(_ open: Bool) {
@@ -1579,6 +1594,8 @@ final class AppState {
             && !isProbingSystemFocus
             && displayMode != .allExpandedForOrganizing
             && !catalogService.lastOverflowIsExpanded
+            && !catalogService.lastLiveActivityIsExpanded
+            && !catalogService.isLiveActivityTransitioning
         let shouldCheckUpdates = settings.showForUpdates.isEnabled
         if captureSnapshots || shouldCheckUpdates {
             let changed = await catalogService.refreshSnapshotsIfAuthorized(
@@ -1587,7 +1604,7 @@ final class AppState {
                 watchConfig: settings.showForUpdates,
                 isAllExpandedForOrganizing: displayMode == .allExpandedForOrganizing,
                 allowUncachedDuringOverflow: true,
-                allowPeriodicOnscreenRefresh: isAnySnapshotUIOpen,
+                allowPeriodicOnscreenRefresh: isLivePreviewVisiblyOpen,
                 rescanBoundsProvider: { [weak self] in
                     self?.catalogService.liveOnscreenBounds(for: finalItems) ?? [:]
                 }
@@ -2898,22 +2915,46 @@ final class AppState {
                 self.activeActivationCCRevealLease = ccLease
 
                 if !needsAssessmentReveal {
+                    // Pre-yield leftmost third-party alwaysShown items when headroom between the notch/Live Activity
+                    // pill + Douhua Bar's own toggle icon and the shown items is too tight, so revealing the target
+                    // never triggers macOS 27.3's `<<` overflow arrow or folds Douhua Bar's own icon away.
+                    let visibleShownItems = self.items.filter {
+                        !$0.isOffscreen
+                            && ScreenMenuBarBounds.isOnscreen($0.bounds)
+                            && !self.controlCenterVisibilityService.isBundleConcealed($0.bundleIdentifier)
+                    }
+                    let geometry = self.effectiveLeftBarrierAndScreenMaxX()
+                    let ownToggleWidthReserve: Double = (self.separatorEngine.currentBoundaries().mainToggleMinX != nil) ? 40.0 : 0.0
+                    let adjustedLeftBarrierX = geometry.leftBarrierX.map { $0 + ownToggleWidthReserve }
+                    self.activationTempConcealBundleIDs = NativeOverflowPlanner.computeActivationYieldBundles(
+                        visibleItems: visibleShownItems,
+                        targetItem: item,
+                        sawSystemOverflowIndicator: self.catalogService.lastScanSawOverflowIndicator,
+                        leftBarrierX: adjustedLeftBarrierX,
+                        screenMaxX: geometry.screenMaxX,
+                        protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(relatedTargetBundles),
+                        ownBundleID: Bundle.main.bundleIdentifier
+                    )
+
+                    var ccRevealInitiatedAt = Date()
                     self.syncNativeHidingIfNeeded()
                     // Wait slightly past TrailingItemPreferredPositions's 150ms nudge cycle so MenuBarAgent materializes the live scene.
                     try? await Task.sleep(for: .milliseconds(165))
                     guard self.activationGeneration == gen && !Task.isCancelled else { return }
-                    if let match = await self.pollOnscreenMatch(
+                    var ccMaterializedMatch = await self.pollOnscreenMatch(
                         for: item,
                         notchFloorX: notchFloorX,
                         maxAttempts: 24,
                         requiredStableChecks: 2
-                    ) {
-                        targetToClick = match
-                    } else if self.catalogService.lastScanSawOverflowIndicator && NativeAssessmentHidingService.isAvailable {
-                        // Item is folded behind macOS 27's `<<` overflow arrow: temporarily conceal all other
-                        // third-party apps via solo peek so `<<` clears and the target materializes onscreen.
+                    )
+                    if ccMaterializedMatch == nil
+                        && self.catalogService.lastScanSawOverflowIndicator
+                        && NativeAssessmentHidingService.isAvailable {
+                        // Item is folded behind macOS 27's `<<` overflow arrow: first try solo peek
+                        // to clear `<<` without disturbing the left menu bar.
                         let concealOthers = self.allConcealableThirdPartyBundles(excludingTargetBundleID: item.bundleIdentifier)
                         if !concealOthers.isEmpty {
+                            ccRevealInitiatedAt = Date()
                             classicOverflowRelease = await self.nativeHidingService.activateTemporaryPeek(
                                 concealingBundleIDs: concealOthers,
                                 runningBundleIDs: RunningAppCache.shared.bundleIDs,
@@ -2932,7 +2973,7 @@ final class AppState {
                                     maxAttempts: 16,
                                     requiredStableChecks: 2
                                 ) {
-                                    targetToClick = match
+                                    ccMaterializedMatch = match
                                 } else {
                                     // Target still failed to materialize — immediately release peek so shown icons
                                     // NEVER remain wiped in the top menu bar.
@@ -2941,6 +2982,55 @@ final class AppState {
                                     self.activeActivationClassicRelease = nil
                                 }
                             }
+                        }
+                    }
+                    // Universal fallback for macOS 27's native `<<` overflow arrow: if solo peek could not
+                    // materialize the folded item (e.g. Qt/Electron/helper apps or system-icon crowding),
+                    // expand the native overflow chevron directly and match left of the notch.
+                    if ccMaterializedMatch == nil && self.catalogService.lastScanSawOverflowIndicator {
+                        if !self.isSettingsWindowOpen && !self.isOnboardingWindowOpen {
+                            self.setTemporaryAppMenusHidden(true)
+                            self.activeActivationHidAppMenus = true
+                            try? await Task.sleep(for: .milliseconds(60))
+                        }
+                        if !self.catalogService.lastOverflowIsExpanded {
+                            ccRevealInitiatedAt = Date()
+                            if self.catalogService.toggleSystemOverflowChevron() {
+                                self.activeActivationToggledOverflow = true
+                            }
+                        }
+                        ccMaterializedMatch = await self.pollOnscreenMatch(
+                            for: item,
+                            notchFloorX: notchFloorX,
+                            maxAttempts: 14,
+                            requiredStableChecks: 2,
+                            allowLeftOfNotch: true
+                        )
+                    }
+                    if let match = ccMaterializedMatch {
+                        // On macOS 27.3+, MenuBarAgent runs a ~760ms CoreAnimation layout transition
+                        // (`Setup update source` -> `Invalidating update source`) when revealing/yielding items.
+                        // AX reports the final target rect early while hit-testing still swallows clicks mid-animation.
+                        // Wait until the layout animation settles (>= 850ms from transition start) and re-read fresh bounds.
+                        let settleTargetSeconds: TimeInterval = 0.85
+                        let elapsed = Date().timeIntervalSince(ccRevealInitiatedAt)
+                        if elapsed < settleTargetSeconds {
+                            let remainingMs = Int(((settleTargetSeconds - elapsed) * 1000.0).rounded(.up))
+                            if remainingMs > 0 {
+                                try? await Task.sleep(for: .milliseconds(remainingMs))
+                                guard self.activationGeneration == gen && !Task.isCancelled else { return }
+                            }
+                        }
+                        if let freshPostAnimationMatch = await self.pollOnscreenMatch(
+                            for: item,
+                            notchFloorX: notchFloorX,
+                            maxAttempts: 1,
+                            requiredStableChecks: 1,
+                            allowLeftOfNotch: self.activeActivationToggledOverflow
+                        ) {
+                            targetToClick = freshPostAnimationMatch
+                        } else {
+                            targetToClick = match
                         }
                     }
                     guard self.activationGeneration == gen && !Task.isCancelled else { return }
@@ -3104,6 +3194,58 @@ final class AppState {
                         }
                     }
                 }
+                if targetToClick.isOffscreen && self.catalogService.lastScanSawOverflowIndicator {
+                    if !self.isSettingsWindowOpen && !self.isOnboardingWindowOpen {
+                        self.setTemporaryAppMenusHidden(true)
+                        self.activeActivationHidAppMenus = true
+                        try? await Task.sleep(for: .milliseconds(60))
+                    }
+                    if !self.catalogService.lastOverflowIsExpanded {
+                        if self.catalogService.toggleSystemOverflowChevron() {
+                            self.activeActivationToggledOverflow = true
+                        }
+                    }
+                    if let match = await self.pollOnscreenMatch(
+                        for: item,
+                        notchFloorX: notchFloorX,
+                        maxAttempts: 14,
+                        requiredStableChecks: 2,
+                        allowLeftOfNotch: true
+                    ) {
+                        targetToClick = match
+                    }
+                }
+            } else if !needsControlCenterReveal && !needsAssessmentReveal && self.catalogService.lastScanSawOverflowIndicator {
+                // An `alwaysShown` item may have been folded behind macOS's `<<` arrow since the last scan.
+                let quickOnscreen = await self.pollOnscreenMatch(
+                    for: item,
+                    notchFloorX: notchFloorX,
+                    maxAttempts: 1,
+                    requiredStableChecks: 1
+                )
+                if let quickOnscreen {
+                    targetToClick = quickOnscreen
+                } else if self.catalogService.lastScanSawOverflowIndicator {
+                    if !self.isSettingsWindowOpen && !self.isOnboardingWindowOpen {
+                        self.setTemporaryAppMenusHidden(true)
+                        self.activeActivationHidAppMenus = true
+                        try? await Task.sleep(for: .milliseconds(60))
+                    }
+                    if !self.catalogService.lastOverflowIsExpanded {
+                        if self.catalogService.toggleSystemOverflowChevron() {
+                            self.activeActivationToggledOverflow = true
+                        }
+                    }
+                    if let match = await self.pollOnscreenMatch(
+                        for: item,
+                        notchFloorX: notchFloorX,
+                        maxAttempts: 14,
+                        requiredStableChecks: 2,
+                        allowLeftOfNotch: true
+                    ) {
+                        targetToClick = match
+                    }
+                }
             }
 
             if (needsControlCenterReveal || needsAssessmentReveal || needsClassicOverflowPeek)
@@ -3142,8 +3284,10 @@ final class AppState {
                 catalog: self.catalogService,
                 separatorEngine: self.separatorEngine,
                 currentMode: priorMode,
-                alreadyRevealedByCaller: (needsControlCenterReveal || needsAssessmentReveal || needsClassicOverflowPeek),
+                alreadyRevealedByCaller: (needsControlCenterReveal || needsAssessmentReveal || needsClassicOverflowPeek || self.activeActivationToggledOverflow),
                 allowLeftOfNotch: self.activeActivationToggledOverflow
+                    || self.catalogService.lastOverflowIsExpanded
+                    || (!targetToClick.isOffscreen && targetToClick.bounds.x < notchFloorX)
             ) { _ in
                 temporarilyRevealed = true
             }
@@ -4098,6 +4242,12 @@ final class AppState {
               !isBootstrappingHiddenGlyphs else {
             return
         }
+        // macOS 27.3+: while a Live Activity pill (e.g. AXVisualSupportAgent) is expanded or animating,
+        // freeze automatic overflow so transient pill geometry never hides alwaysShown apps.
+        if catalogService.lastLiveActivityIsExpanded || catalogService.isLiveActivityTransitioning {
+            crowdingDebouncer.recordExternalTransition()
+            return
+        }
 
         var protectedSet = NativeHidingPlanner.protectedBundleIDs
             .union(activeRecentlyLaunchedBundles())
@@ -5010,8 +5160,22 @@ final class AppState {
 
     private func updateMenuBarStylingOverlay(boundaries: DividerBoundaries) {
         let minScreenX = ScreenMenuBarBounds.minQuartzX()
+        let notchRightFloor = Double((NSScreen.main ?? NSScreen.screens.first)?.auxiliaryTopRightArea?.minX ?? 0)
         let visibleXs = items.filter { !$0.isOffscreen && ScreenMenuBarBounds.isOnscreen($0.bounds) }.map(\.bounds.x)
-        let candidateMinX = ([boundaries.mainToggleMinX, boundaries.hiddenDividerMinX] + visibleXs.map { Optional($0) })
+        // Include macOS 27.3+ compact Live Activity pills and system overflow chevrons on the right
+        // side of the menu bar so the split-pill styling backdrop wraps them cleanly.
+        let liveActivityXs = catalogService.lastLiveActivityFrames
+            .map { Double($0.minX) }
+            .filter { $0 >= max(minScreenX - 2.0, notchRightFloor - 2.0) }
+        let overflowXs = catalogService.lastOverflowIndicatorFrames
+            .map { Double($0.minX) }
+            .filter { $0 >= max(minScreenX - 2.0, notchRightFloor - 2.0) }
+        let candidateMinX = (
+            [boundaries.mainToggleMinX, boundaries.hiddenDividerMinX]
+                + visibleXs.map { Optional($0) }
+                + liveActivityXs.map { Optional($0) }
+                + overflowXs.map { Optional($0) }
+        )
             .compactMap { $0 }
             .filter { $0 >= minScreenX - 2.0 }
             .min()
@@ -5673,11 +5837,12 @@ final class AppState {
             var elapsedMs = 0
             var fullCatalogElapsedMs = 0
             while !Task.isCancelled {
-                let uiOpen = isSettingsWindowOpen || isFloatingBarVisible || isCommandBarVisible
+                let previewVisible = isLivePreviewVisiblyOpen
+                let uiOpen = previewVisible || isCommandBarVisible
                 let needsFocusBannerWatch = nativeHidingService.isAssertionActive
                 let sleepStepMs = needsFocusBannerWatch
                     ? 5000
-                    : (uiOpen ? 3000 : (settings.showForUpdates.isEnabled ? 15000 : 45000))
+                    : (previewVisible ? 5000 : (settings.showForUpdates.isEnabled ? 15000 : 45000))
 
                 try? await Task.sleep(for: .milliseconds(sleepStepMs))
                 guard !Task.isCancelled else { break }
@@ -5725,24 +5890,26 @@ final class AppState {
                     continue
                 }
 
-                let targetFullIntervalMs = uiOpen
-                    ? 3000
+                let targetFullIntervalMs = previewVisible
+                    ? 5000
                     : (needsFocusBannerWatch ? 30000 : 45000)
-                guard (uiOpen ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs else { continue }
+                guard (previewVisible ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs else { continue }
                 elapsedMs = 0
                 fullCatalogElapsedMs = 0
 
                 if !isReordering {
-                    let allowBgCapture = (isSettingsWindowOpen || isFloatingBarVisible)
+                    let allowBgCapture = previewVisible
                         && displayMode != .allExpandedForOrganizing
                         && !catalogService.lastOverflowIsExpanded
+                        && !catalogService.lastLiveActivityIsExpanded
+                        && !catalogService.isLiveActivityTransitioning
                         && !isProbingSystemFocus
                     let needsSnapshotRefresh: Bool
                     if allowBgCapture {
                         let windowsChanged = windowChangeDetector.hasChanged(comparedTo: catalogService.currentMenuBarWindowSignature())
                         let hasStaleGlyph = items.contains {
-                            !$0.isOffscreen && (catalogService.needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 15.0)
-                                || catalogService.hasVisualSignatureChanged($0))
+                            !$0.isOffscreen && (catalogService.needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 180.0)
+                                || catalogService.hasVisualSignatureChangedEligibleForRecapture($0))
                         }
                         needsSnapshotRefresh = windowsChanged || hasStaleGlyph
                     } else {

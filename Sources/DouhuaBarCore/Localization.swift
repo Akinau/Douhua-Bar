@@ -670,6 +670,9 @@ public struct L10n: Sendable, Equatable {
     }
     public var aboutViewRepoBtn: String { pick("访问项目主页", "リポジトリを開く", "GitHub Repository") }
     public var aboutViewLicenseBtn: String { pick("查看 GPL-3.0 协议", "GPL-3.0 全文を見る", "View GPL-3.0 License") }
+    public var aboutCheckForUpdatesBtn: String { pick("检查更新", "アップデートを確認", "Check for Updates") }
+    public var aboutProjectRepoBtn: String { pick("项目仓库", "リポジトリ", "GitHub Repo") }
+    public var aboutReleasesTooltip: String { pick("打开 GitHub Releases 查看最新版本", "GitHub Releases で最新バージョンを確認", "Open GitHub Releases to check for new versions") }
     public var aboutAuthorSectionTitle: String { pick("开发者与项目", "開発者・プロジェクト", "Developer & Project") }
     public var aboutShowFullLicenseToggle: String { pick("展开 GPL-3.0 许可声明", "GPL-3.0 ライセンス条項を表示", "Show GPL-3.0 License Notice") }
 

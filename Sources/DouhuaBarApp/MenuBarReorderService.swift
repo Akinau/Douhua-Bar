@@ -243,9 +243,58 @@ final class MenuBarReorderService {
         let holdMs = AppCompatibilityRegistry.cursorHoldAfterClickUpMs(bundleID: targetItem.bundleIdentifier)
         let allowPIDFallback = !AppCompatibilityRegistry.skipPIDClickFallback(bundleID: targetItem.bundleIdentifier)
 
+        let shouldVerifyAndRetryAfterReveal = alreadyRevealedByCaller || wasHiddenOrOffscreen
+
         if clickKind == .right {
             if hasLiveOnscreenBounds {
                 await performHIDClick(at: center, clickKind: .right, modifiers: cgFlags, holdAfterUpMs: holdMs)
+                if shouldVerifyAndRetryAfterReveal {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if !didItemRespondVisually(
+                        relatedPIDs: relatedPIDs,
+                        wasAlreadyFrontmost: wasAlreadyFrontmost,
+                        beforeWindowIDs: beforeWindowIDs,
+                        beforePopupWindowIDs: beforePopupWindowIDs,
+                        axElement: axElement
+                    ) {
+                        try? await Task.sleep(for: .milliseconds(320))
+                        if !didItemRespondVisually(
+                            relatedPIDs: relatedPIDs,
+                            wasAlreadyFrontmost: wasAlreadyFrontmost,
+                            beforeWindowIDs: beforeWindowIDs,
+                            beforePopupWindowIDs: beforePopupWindowIDs,
+                            axElement: axElement
+                        ) {
+                            let refreshed = refreshedLiveTarget(
+                                for: targetItem,
+                                fallbackCenter: center,
+                                fallbackAXElement: axElement,
+                                catalog: catalog,
+                                separatorEngine: separatorEngine,
+                                defaultNewItemSection: defaultNewItemSection
+                            )
+                            await performHIDClick(at: refreshed.center, clickKind: .right, modifiers: cgFlags, holdAfterUpMs: holdMs)
+                            try? await Task.sleep(for: .milliseconds(150))
+                            let activeAX = refreshed.axElement ?? axElement
+                            if !didItemRespondVisually(
+                                relatedPIDs: relatedPIDs,
+                                wasAlreadyFrontmost: wasAlreadyFrontmost,
+                                beforeWindowIDs: beforeWindowIDs,
+                                beforePopupWindowIDs: beforePopupWindowIDs,
+                                axElement: activeAX
+                            ), let activeAX {
+                                AXUIElementSetMessagingTimeout(activeAX, 0.25)
+                                var actionsRef: CFArray?
+                                let actionNames = (AXUIElementCopyActionNames(activeAX, &actionsRef) == .success)
+                                    ? (actionsRef as? [String] ?? [])
+                                    : []
+                                if actionNames.contains("AXShowMenu") {
+                                    _ = AXUIElementPerformAction(activeAX, "AXShowMenu" as CFString)
+                                }
+                            }
+                        }
+                    }
+                }
                 return true
             }
 
@@ -292,6 +341,54 @@ final class MenuBarReorderService {
 
         if hasLiveOnscreenBounds {
             await performHIDClick(at: center, clickKind: .left, modifiers: cgFlags, holdAfterUpMs: holdMs)
+            if shouldVerifyAndRetryAfterReveal {
+                try? await Task.sleep(for: .milliseconds(150))
+                if !didItemRespondVisually(
+                    relatedPIDs: relatedPIDs,
+                    wasAlreadyFrontmost: wasAlreadyFrontmost,
+                    beforeWindowIDs: beforeWindowIDs,
+                    beforePopupWindowIDs: beforePopupWindowIDs,
+                    axElement: axElement
+                ) {
+                    try? await Task.sleep(for: .milliseconds(320))
+                    if !didItemRespondVisually(
+                        relatedPIDs: relatedPIDs,
+                        wasAlreadyFrontmost: wasAlreadyFrontmost,
+                        beforeWindowIDs: beforeWindowIDs,
+                        beforePopupWindowIDs: beforePopupWindowIDs,
+                        axElement: axElement
+                    ) {
+                        let refreshed = refreshedLiveTarget(
+                            for: targetItem,
+                            fallbackCenter: center,
+                            fallbackAXElement: axElement,
+                            catalog: catalog,
+                            separatorEngine: separatorEngine,
+                            defaultNewItemSection: defaultNewItemSection
+                        )
+                        await performHIDClick(at: refreshed.center, clickKind: .left, modifiers: cgFlags, holdAfterUpMs: holdMs)
+                        try? await Task.sleep(for: .milliseconds(150))
+                        let activeAX = refreshed.axElement ?? axElement
+                        if cgFlags.isEmpty,
+                           !didItemRespondVisually(
+                               relatedPIDs: relatedPIDs,
+                               wasAlreadyFrontmost: wasAlreadyFrontmost,
+                               beforeWindowIDs: beforeWindowIDs,
+                               beforePopupWindowIDs: beforePopupWindowIDs,
+                               axElement: activeAX
+                           ),
+                           let activeAX {
+                            AXUIElementSetMessagingTimeout(activeAX, 0.25)
+                            var actionsRef: CFArray?
+                            let actionNames = (AXUIElementCopyActionNames(activeAX, &actionsRef) == .success)
+                                ? (actionsRef as? [String] ?? [])
+                                : []
+                            let preferredAction = actionNames.contains("AXShowMenu") ? "AXShowMenu" : kAXPressAction
+                            _ = AXUIElementPerformAction(activeAX, preferredAction as CFString)
+                        }
+                    }
+                }
+            }
             return true
         }
 
@@ -350,6 +447,34 @@ final class MenuBarReorderService {
         }
 
         return false
+    }
+
+    private func refreshedLiveTarget(
+        for targetItem: MenuBarItemSnapshot,
+        fallbackCenter: CGPoint,
+        fallbackAXElement: AXUIElement?,
+        catalog: MenuBarCatalogService,
+        separatorEngine: StatusBarSeparatorEngine,
+        defaultNewItemSection: MenuBarSection
+    ) -> (center: CGPoint, axElement: AXUIElement?) {
+        if targetItem.windowID > 0, let liveRect = Self.liveWindowBounds(for: targetItem.windowID) {
+            return (CGPoint(x: liveRect.midX, y: liveRect.midY), catalog.axElementsBySnapshotID[targetItem.id] ?? fallbackAXElement)
+        }
+        let dummyProfile = BarProfile(name: "Temp", itemSections: [targetItem.key.canonicalID: targetItem.section])
+        let refreshed = catalog.scanMenuBarItems(
+            boundaries: separatorEngine.currentBoundaries(),
+            ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
+            profile: dummyProfile,
+            ignoreDividerGeometryForSavedRules: true,
+            defaultSectionForUnsaved: defaultNewItemSection
+        )
+        if let match = bestLiveMatch(for: targetItem, in: refreshed),
+           !match.isOffscreen,
+           match.bounds.width > 2,
+           ScreenMenuBarBounds.isOnscreen(match.bounds) {
+            return (CGPoint(x: match.bounds.midX, y: match.bounds.midY), catalog.axElementsBySnapshotID[match.id] ?? fallbackAXElement)
+        }
+        return (fallbackCenter, catalog.axElementsBySnapshotID[targetItem.id] ?? fallbackAXElement)
     }
 
     private func bestLiveMatch(for target: MenuBarItemSnapshot, in candidates: [MenuBarItemSnapshot]) -> MenuBarItemSnapshot? {

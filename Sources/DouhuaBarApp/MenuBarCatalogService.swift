@@ -250,18 +250,28 @@ final class MenuBarCatalogService {
     private(set) var lastOverflowIndicatorMinX: Double?
     private(set) var lastOverflowIndicatorFrames: [CGRect] = []
     private(set) var lastLiveActivityFrames: [CGRect] = []
+    private(set) var lastLiveActivityIsExpanded: Bool = false
+    private var lastLiveActivitySignature: String = ""
+    private var liveActivityTransitionUntil: Date = .distantPast
+    private let liveActivityTransitionCooldown: TimeInterval = 1.2
+    var isLiveActivityTransitioning: Bool { Date() < liveActivityTransitionUntil }
     private var appIconCache: [String: NSImage] = [:]
     private var previousSignatures: [String: String] = [:]
     private var lastUpdateTriggerAt: [String: Date] = [:]
     private var lastCapturedAtByCanonicalID: [String: Date] = [:]
-    /// Visual-state signature (AX title/description + width) at last capture. Any change forces an
-    /// immediate recapture, so dynamic icons (Focus/Sleep/Work variants, network meters, badges) follow
-    /// the real menu bar instead of waiting for the 15s freshness window.
+    private let dynamicRecaptureMinInterval: TimeInterval = 45.0
+    /// Normalized visual-state signature (numeric telemetry stripped + 4pt width bucket) at last capture.
+    /// Prevents live counters (e.g. iStat Menus network speed, clock seconds) from triggering ScreenCaptureKit
+    /// every few seconds while still refreshing when real state or width changes.
     private var lastCapturedSignatureByCanonicalID: [String: String] = [:]
     private var pendingSignatureByCanonicalID: [String: String] = [:]
 
     static func visualSignature(of item: MenuBarItemSnapshot) -> String {
-        "\(item.axTitle)|\(item.axDescription)|\(Int(item.bounds.width.rounded()))"
+        MenuBarVisualSignatureNormalizer.normalizedSignature(
+            title: item.axTitle,
+            description: item.axDescription,
+            width: item.bounds.width
+        )
     }
     private var lastWrittenGlyphHashByCanonicalID: [String: UInt64] = [:]
     private var lastDiskWriteAtByCanonicalID: [String: Date] = [:]
@@ -712,6 +722,7 @@ final class MenuBarCatalogService {
         var overflowIndicatorX: Double?
         var overflowFrames: [CGRect] = []
         var liveActivityFrames: [CGRect] = []
+        var liveActivityIsExpanded = false
         let myPID = ProcessInfo.processInfo.processIdentifier
         let myBundleID = Bundle.main.bundleIdentifier
 
@@ -865,7 +876,11 @@ final class MenuBarCatalogService {
                     continue
                 }
 
-                let axScan = readAXExtrasMenuBar(for: pid)
+                let isMenuBarAgentProcess = (bid == "com.apple.MenuBarAgent")
+                let axScan = readAXExtrasMenuBar(for: pid, isMenuBarAgent: isMenuBarAgentProcess)
+                if axScan.liveActivityIsExpanded {
+                    liveActivityIsExpanded = true
+                }
                 if !axScan.children.isEmpty {
                     knownEmptyAXUntilByPID.removeValue(forKey: pid)
                     if !bidLower.isEmpty {
@@ -921,8 +936,18 @@ final class MenuBarCatalogService {
                         }
                         return nil
                     }
-                    if child.subrole == "AXLiveActivity" {
-                        if child.frame.width > 0 && child.frame.height > 0 {
+                    if MenuBarLiveActivityClassifier.isLiveActivityMetadata(
+                        subrole: child.subrole,
+                        identifier: child.identifier
+                    ) {
+                        if MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                            role: "AXMenuBarItem",
+                            subrole: child.subrole,
+                            identifier: child.identifier,
+                            frame: child.frame
+                        ) {
+                            liveActivityIsExpanded = true
+                        } else if child.frame.width > 0 && child.frame.height > 0 {
                             liveActivityFrames.append(child.frame)
                         }
                         return nil
@@ -1172,7 +1197,25 @@ final class MenuBarCatalogService {
         self.lastOverflowButtonElement = overflowButtonElement
         self.lastOverflowIndicatorMinX = overflowIndicatorX
         self.lastOverflowIndicatorFrames = overflowFrames
-        self.lastLiveActivityFrames = liveActivityFrames
+        let compactLiveActivityFrames = liveActivityFrames.filter { $0.width <= MenuBarLiveActivityClassifier.defaultCompactPillMaxWidth && $0.height <= MenuBarLiveActivityClassifier.defaultMenuBarMaxHeight }
+        let newLiveActivitySig = "\(liveActivityIsExpanded)|" + compactLiveActivityFrames.map { "\(Int(($0.minX / 8.0).rounded()))x\(Int(($0.width / 8.0).rounded()))" }.sorted().joined(separator: ",")
+        if !self.lastLiveActivitySignature.isEmpty && newLiveActivitySig != self.lastLiveActivitySignature {
+            self.liveActivityTransitionUntil = Date().addingTimeInterval(liveActivityTransitionCooldown)
+            _ = captureGenerationGate.advance()
+            DiagnosticRecorder.shared.record(
+                .scan,
+                "Live Activity state transition",
+                metadata: [
+                    "expanded": "\(liveActivityIsExpanded)",
+                    "compactFrames": "\(compactLiveActivityFrames.count)",
+                    "prevSig": self.lastLiveActivitySignature,
+                    "newSig": newLiveActivitySig
+                ]
+            )
+        }
+        self.lastLiveActivitySignature = newLiveActivitySig
+        self.lastLiveActivityIsExpanded = liveActivityIsExpanded
+        self.lastLiveActivityFrames = compactLiveActivityFrames
         self.axElementsBySnapshotID = newAXMap
 
         var deduped: [String: MenuBarItemSnapshot] = [:]
@@ -1237,8 +1280,8 @@ final class MenuBarCatalogService {
                 && (forceRecapture
                     || snapshotCacheByCanonicalID[$0.key.canonicalID] == nil
                     || (allowPeriodicOnscreenRefresh && (
-                        needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 15.0)
-                        || lastCapturedSignatureByCanonicalID[$0.key.canonicalID] != Self.visualSignature(of: $0)
+                        needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 180.0)
+                        || hasVisualSignatureChangedEligibleForRecapture($0, now: now)
                     )))
         }
         for item in onscreenItems {
@@ -1301,13 +1344,19 @@ final class MenuBarCatalogService {
             return a.contains(CGPoint(x: b.midX, y: b.midY)) || b.contains(CGPoint(x: a.midX, y: a.midY))
         }
 
+        let liveActivityTransitioning = isLiveActivityTransitioning
         let stripDecision = MenuBarSnapshotCaptureSafety.evaluateStripCaptureSafety(
             sawOverflowIndicator: lastScanSawOverflowIndicator,
             isOverflowExpanded: lastOverflowIsExpanded,
             isAllExpandedForOrganizing: isAllExpandedForOrganizing,
             allowUncachedDuringOverflow: allowUncachedDuringOverflow,
-            allowTargetedCompatDuringExpandedOverflow: allowTargetedCompatDuringExpandedOverflow
+            allowTargetedCompatDuringExpandedOverflow: allowTargetedCompatDuringExpandedOverflow,
+            isLiveActivityExpanded: lastLiveActivityIsExpanded,
+            isLiveActivityTransitioning: liveActivityTransitioning
         )
+        if stripDecision == .blockAll && !forceRecapture && (lastLiveActivityIsExpanded || liveActivityTransitioning) {
+            return changedItems
+        }
         DiagnosticRecorder.shared.record(
             .snapshots,
             "Snapshot refresh starting",
@@ -1316,6 +1365,8 @@ final class MenuBarCatalogService {
                 "decision": "\(stripDecision)",
                 "sawOverflow": "\(lastScanSawOverflowIndicator)",
                 "overflowExpanded": "\(lastOverflowIsExpanded)",
+                "liveActivityExpanded": "\(lastLiveActivityIsExpanded)",
+                "liveActivityTransitioning": "\(liveActivityTransitioning)",
                 "forceRecapture": "\(forceRecapture)"
             ]
         )
@@ -2197,6 +2248,12 @@ final class MenuBarCatalogService {
         return last != Self.visualSignature(of: item)
     }
 
+    func hasVisualSignatureChangedEligibleForRecapture(_ item: MenuBarItemSnapshot, now: Date = Date()) -> Bool {
+        guard hasVisualSignatureChanged(item) else { return false }
+        guard let lastCaptured = lastCapturedAtByCanonicalID[item.key.canonicalID] else { return true }
+        return now.timeIntervalSince(lastCaptured) >= dynamicRecaptureMinInterval
+    }
+
     @MainActor
     func liveOnscreenBounds(for targets: [MenuBarItemSnapshot]) -> [String: CodableRect] {
         guard !targets.isEmpty else { return [:] }
@@ -2381,7 +2438,10 @@ final class MenuBarCatalogService {
         }
         for bid in ["com.apple.MenuBarAgent", "com.apple.controlcenter"] {
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
-                let axScan = readAXExtrasMenuBar(for: app.processIdentifier)
+                let axScan = readAXExtrasMenuBar(
+                    for: app.processIdentifier,
+                    isMenuBarAgent: (bid == "com.apple.MenuBarAgent")
+                )
                 if let ov = axScan.overflowButtonElement {
                     lastOverflowButtonElement = ov
                     AXUIElementSetMessagingTimeout(ov, 0.2)
@@ -2394,11 +2454,12 @@ final class MenuBarCatalogService {
         return false
     }
 
-    private func readAXExtrasMenuBar(for pid: Int32) -> (
+    private func readAXExtrasMenuBar(for pid: Int32, isMenuBarAgent: Bool = false) -> (
         children: [AXMenuBarChild],
         overflowFrames: [CGRect],
         overflowButtonElement: AXUIElement?,
-        overflowIsExpanded: Bool
+        overflowIsExpanded: Bool,
+        liveActivityIsExpanded: Bool
     ) {
         let appAX: AXUIElement
         if let cachedAX = axAppElementCache[pid] {
@@ -2414,6 +2475,7 @@ final class MenuBarCatalogService {
         var overflowFrames: [CGRect] = []
         var overflowButtonElement: AXUIElement?
         var overflowIsExpanded = false
+        var liveActivityIsExpanded = false
 
         var extrasRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appAX, kAXExtrasMenuBarAttribute as CFString, &extrasRef)
@@ -2422,7 +2484,13 @@ final class MenuBarCatalogService {
            CFGetTypeID(extrasRaw) == AXUIElementGetTypeID() {
             let extrasElement = unsafeDowncast(extrasRaw, to: AXUIElement.self)
             AXUIElementSetMessagingTimeout(extrasElement, 0.15)
-            collectAXMenuBarLeaves(from: extrasElement, depth: 0, output: &collected)
+            collectAXMenuBarLeaves(
+                from: extrasElement,
+                depth: 0,
+                isMenuBarAgent: isMenuBarAgent,
+                output: &collected,
+                sawExpandedLiveActivity: &liveActivityIsExpanded
+            )
             if let ov = readAXOverflowButton(from: extrasElement) {
                 overflowFrames.append(ov.frame)
                 overflowButtonElement = ov.element
@@ -2445,7 +2513,7 @@ final class MenuBarCatalogService {
             }
         }
 
-        return (collected, overflowFrames, overflowButtonElement, overflowIsExpanded)
+        return (collected, overflowFrames, overflowButtonElement, overflowIsExpanded, liveActivityIsExpanded)
     }
 
     private func readAXOverflowButton(from barElement: AXUIElement) -> (element: AXUIElement, frame: CGRect, isExpanded: Bool)? {
@@ -2473,7 +2541,13 @@ final class MenuBarCatalogService {
         return (ovEl, CGRect(origin: origin, size: size), isExpanded)
     }
 
-    private func collectAXMenuBarLeaves(from container: AXUIElement, depth: Int, output: inout [AXMenuBarChild]) {
+    private func collectAXMenuBarLeaves(
+        from container: AXUIElement,
+        depth: Int,
+        isMenuBarAgent: Bool = false,
+        output: inout [AXMenuBarChild],
+        sawExpandedLiveActivity: inout Bool
+    ) {
         guard depth < 5 else { return }
         var childrenRef: CFTypeRef?
         let childStatus = AXUIElementCopyAttributeValue(container, kAXChildrenAttribute as CFString, &childrenRef)
@@ -2489,19 +2563,65 @@ final class MenuBarCatalogService {
         for child in children {
             AXUIElementSetMessagingTimeout(child, 0.15)
             let role = copyStringAttribute(child, attribute: kAXRoleAttribute as CFString) ?? ""
-            // macOS 27 MenuBarAgent nests AXMenuBarItem inside container groups (AXGroup / AXHostingView).
-            if containerRoles.contains(role) {
-                collectAXMenuBarLeaves(from: child, depth: depth + 1, output: &output)
-                continue
-            }
-            let title = copyStringAttribute(child, attribute: kAXTitleAttribute as CFString) ?? ""
-            let desc = copyStringAttribute(child, attribute: kAXDescriptionAttribute as CFString) ?? ""
-            let val = copyStringAttribute(child, attribute: kAXValueAttribute as CFString) ?? ""
-            let identifier = copyStringAttribute(child, attribute: kAXIdentifierAttribute as CFString) ?? ""
             let subrole = copyStringAttribute(child, attribute: kAXSubroleAttribute as CFString) ?? ""
+            let identifier = copyStringAttribute(child, attribute: kAXIdentifierAttribute as CFString) ?? ""
             let origin = copyPointAttribute(child, attribute: kAXPositionAttribute as CFString) ?? .zero
             let size = copySizeAttribute(child, attribute: kAXSizeAttribute as CFString) ?? .zero
             let frame = CGRect(origin: origin, size: size)
+
+            if isMenuBarAgent
+                && MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                    role: role,
+                    subrole: subrole,
+                    identifier: identifier,
+                    frame: frame
+                ) {
+                sawExpandedLiveActivity = true
+                continue
+            }
+
+            // macOS 27 MenuBarAgent nests AXMenuBarItem inside container groups (AXGroup / AXHostingView),
+            // but never recurse into Live Activity pills or popovers outside the menu bar band.
+            if containerRoles.contains(role) {
+                if isMenuBarAgent && MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: subrole, identifier: identifier) {
+                    output.append(
+                        AXMenuBarChild(
+                            element: child,
+                            title: copyStringAttribute(child, attribute: kAXTitleAttribute as CFString) ?? "",
+                            description: copyStringAttribute(child, attribute: kAXDescriptionAttribute as CFString) ?? "",
+                            value: copyStringAttribute(child, attribute: kAXValueAttribute as CFString) ?? "",
+                            identifier: identifier,
+                            subrole: subrole,
+                            frame: frame
+                        )
+                    )
+                    continue
+                }
+                collectAXMenuBarLeaves(
+                    from: child,
+                    depth: depth + 1,
+                    isMenuBarAgent: isMenuBarAgent,
+                    output: &output,
+                    sawExpandedLiveActivity: &sawExpandedLiveActivity
+                )
+                continue
+            }
+
+            let title = copyStringAttribute(child, attribute: kAXTitleAttribute as CFString) ?? ""
+            let desc = copyStringAttribute(child, attribute: kAXDescriptionAttribute as CFString) ?? ""
+            if isMenuBarAgent
+                && MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                    role: role,
+                    subrole: subrole,
+                    identifier: identifier,
+                    title: title,
+                    description: desc,
+                    frame: frame
+                ) {
+                continue
+            }
+
+            let val = copyStringAttribute(child, attribute: kAXValueAttribute as CFString) ?? ""
             output.append(
                 AXMenuBarChild(
                     element: child,

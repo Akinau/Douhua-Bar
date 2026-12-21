@@ -2751,4 +2751,118 @@ struct DouhuaBarCoreTests {
             )
         }
     }
+
+    @Test("MenuBarLiveActivityClassifier detects compact vs expanded pills and skips popover leaves")
+    func liveActivityClassifierAndSafety() {
+        // Compact macOS 27.3 AXVisualSupportAgent Live Activity pill
+        #expect(
+            MenuBarLiveActivityClassifier.isLiveActivityMetadata(
+                subrole: "AXLiveActivity",
+                identifier: "live-activity-pill-com.apple.accessibility.AXVisualSupportAgent"
+            ) == true
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                role: "AXMenuBarItem",
+                subrole: "AXLiveActivity",
+                identifier: "live-activity-pill-com.apple.accessibility.AXVisualSupportAgent",
+                frame: CGRect(x: 1062, y: 7.5, width: 49, height: 24)
+            ) == false
+        )
+
+        // Expanded Live Activity pill or popover sheet below menu bar band
+        #expect(
+            MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                role: "AXMenuBarItem",
+                subrole: "AXLiveActivity",
+                identifier: "live-activity-pill-com.apple.accessibility.AXVisualSupportAgent",
+                frame: CGRect(x: 920, y: 7.5, width: 190, height: 24)
+            ) == true
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                role: "AXGroup",
+                subrole: "",
+                identifier: "",
+                frame: CGRect(x: 900, y: 40, width: 280, height: 180)
+            ) == true
+        )
+
+        // Popover leaf button/text under MenuBarAgent must be skipped;
+        // real menu bar items and in-band AXButton overflow chevrons (`<<`) must pass.
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXButton",
+                subrole: "",
+                identifier: "",
+                frame: CGRect(x: 940, y: 80, width: 120, height: 28)
+            ) == true
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXButton",
+                subrole: "",
+                identifier: "MenuBarOverflowButton",
+                frame: CGRect(x: 1020, y: 7.5, width: 22, height: 24)
+            ) == false
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXMenuBarItem",
+                subrole: "AXMenuExtra",
+                identifier: "ControlCenter.Clock",
+                frame: CGRect(x: 1615, y: 8.5, width: 161, height: 22)
+            ) == false
+        )
+
+        // Strip capture must block during Live Activity expansion or transition animation
+        #expect(
+            MenuBarSnapshotCaptureSafety.evaluateStripCaptureSafety(
+                sawOverflowIndicator: false,
+                isOverflowExpanded: false,
+                isAllExpandedForOrganizing: false,
+                allowUncachedDuringOverflow: true,
+                isLiveActivityExpanded: true,
+                isLiveActivityTransitioning: false
+            ) == .blockAll
+        )
+        #expect(
+            MenuBarSnapshotCaptureSafety.evaluateStripCaptureSafety(
+                sawOverflowIndicator: false,
+                isOverflowExpanded: false,
+                isAllExpandedForOrganizing: false,
+                allowUncachedDuringOverflow: true,
+                isLiveActivityExpanded: false,
+                isLiveActivityTransitioning: true
+            ) == .blockAll
+        )
+    }
+
+    @Test("MenuBarVisualSignatureNormalizer stabilizes telemetry numbers while keeping state changes")
+    func visualSignatureNormalizer() {
+        let sig1 = MenuBarVisualSignatureNormalizer.normalizedSignature(
+            title: "下载 7.08 MB/s, 上传 121.27 KB/s",
+            description: "",
+            width: 83.0
+        )
+        let sig2 = MenuBarVisualSignatureNormalizer.normalizedSignature(
+            title: "下载 0.12 MB/s, 上传 4.50 KB/s",
+            description: "",
+            width: 84.0
+        )
+        #expect(sig1 == sig2)
+
+        // Distinct semantic states (e.g. Focus modes) must still produce different signatures
+        let focusSleep = MenuBarVisualSignatureNormalizer.normalizedSignature(
+            title: "",
+            description: "睡眠",
+            width: 22.0
+        )
+        let focusWork = MenuBarVisualSignatureNormalizer.normalizedSignature(
+            title: "",
+            description: "仕事",
+            width: 22.0
+        )
+        #expect(focusSleep != focusWork)
+    }
 }

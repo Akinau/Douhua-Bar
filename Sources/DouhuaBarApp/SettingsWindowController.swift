@@ -10,6 +10,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     init(appState: AppState) {
         self.appState = appState
+        super.init()
+        appState.isSettingsWindowVisiblyOnScreenProvider = { [weak self] in
+            guard let window = self?.window else { return false }
+            return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
     }
 
     func show() {
@@ -303,6 +308,12 @@ private struct SettingsRootView: View {
             }
         }
         .background(NativeWindowBackdropView(material: .underWindowBackground).ignoresSafeArea())
+        .onAppear {
+            appState.setSettingsMenuBarPreviewActive(selectedTab == .menuBar)
+        }
+        .onChange(of: selectedTab) { _, newTab in
+            appState.setSettingsMenuBarPreviewActive(newTab == .menuBar)
+        }
     }
 }
 
@@ -3106,7 +3117,7 @@ private struct AboutLicensesTabView: View {
 
     var body: some View {
         let l10n = appState.l10n
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -3144,14 +3155,27 @@ private struct AboutLicensesTabView: View {
 
                         Spacer()
 
-                        Button {
-                            if let url = URL(string: "https://github.com/Akinau") {
-                                NSWorkspace.shared.open(url)
+                        HStack(spacing: 8) {
+                            Button {
+                                if let repoURL = URL(string: "https://github.com/Akinau/Douhua-Bar") {
+                                    NSWorkspace.shared.open(repoURL.appendingPathComponent("releases"))
+                                }
+                            } label: {
+                                Label(l10n.aboutCheckForUpdatesBtn, systemImage: "arrow.down.circle")
                             }
-                        } label: {
-                            Label("@Akinau · GitHub", systemImage: "arrow.up.right")
+                            .douhuaGlassButton(prominent: true)
+                            .help(l10n.aboutReleasesTooltip)
+
+                            Button {
+                                if let url = URL(string: "https://github.com/Akinau/Douhua-Bar") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Label(l10n.aboutProjectRepoBtn, systemImage: "arrow.up.right")
+                            }
+                            .douhuaGlassButton()
+                            .help("https://github.com/Akinau/Douhua-Bar")
                         }
-                        .douhuaGlassButton(prominent: true)
                     }
                 }
                 .padding(16)
