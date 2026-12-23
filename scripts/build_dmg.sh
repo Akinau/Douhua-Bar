@@ -7,15 +7,17 @@ APP_DISPLAY_NAME="Douhua Bar"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_DISPLAY_NAME.app"
 DMG_PATH="$BUILD_DIR/$APP_DISPLAY_NAME.dmg"
-RW_DMG_PATH="$BUILD_DIR/.rw-$APP_DISPLAY_NAME.dmg"
-STAGING_DIR="$BUILD_DIR/.dmg-staging"
+# Stage writable DMG under /tmp so local /Users/<name> paths are not embedded in DMG metadata
+TMP_DMG_DIR="$(mktemp -d /tmp/douhuabar-dmg.XXXXXX)"
+RW_DMG_PATH="$TMP_DMG_DIR/.rw-$APP_DISPLAY_NAME.dmg"
+STAGING_DIR="$TMP_DMG_DIR/staging"
 MOUNT_DIR=""
 
 cleanup() {
     if [[ -n "$MOUNT_DIR" && -d "$MOUNT_DIR" ]]; then
         hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
     fi
-    rm -rf "$STAGING_DIR" "$RW_DMG_PATH"
+    rm -rf "$TMP_DMG_DIR"
 }
 trap cleanup EXIT
 
@@ -27,7 +29,7 @@ fi
 
 if [[ "${DOUHUABAR_REBUILD_APP:-1}" == "1" || ! -d "$APP_BUNDLE" ]]; then
     echo "▶ Building $APP_DISPLAY_NAME.app before packaging DMG..."
-    bash "$ROOT_DIR/scripts/build_app.sh"
+    DOUHUABAR_PUBLIC_RELEASE="${DOUHUABAR_PUBLIC_RELEASE:-1}" bash "$ROOT_DIR/scripts/build_app.sh"
 fi
 
 echo "▶ Verifying app signature..."

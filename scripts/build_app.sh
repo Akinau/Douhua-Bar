@@ -36,6 +36,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$CONTENTS_DIR/SharedSupport/bin"
 
 cp "$BIN_PATH" "$MACOS_DIR/$EXEC_NAME"
 chmod +x "$MACOS_DIR/$EXEC_NAME"
+# Strip local debug map paths (N_OSO/N_AST) so personal build directories are not embedded in the binary
+strip -S -x "$MACOS_DIR/$EXEC_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 # Install lightweight douhua CLI helper (PRD §4.2)
@@ -226,23 +228,28 @@ SWIFT_EOF
 
 # Auto-detect a stable Code Signing identity so macOS TCC (Accessibility & Screen Recording)
 # preserves permissions across updates instead of invalidating on every ad-hoc rebuild.
+# For public releases (DOUHUABAR_PUBLIC_RELEASE=1), avoid auto-selecting personal Apple Development certs.
 SIGN_IDENTITY="${DOUHUABAR_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    if printf '%s\n' "$IDENTITIES" | grep -q '"Douhua Bar Local Dev"'; then
-        SIGN_IDENTITY="Douhua Bar Local Dev"
-    elif printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
-        SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-    elif printf '%s\n' "$IDENTITIES" | grep -q '"Apple Development:'; then
-        SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+    if [[ "${DOUHUABAR_PUBLIC_RELEASE:-0}" == "1" ]]; then
+        SIGN_IDENTITY="-"
+    else
+        IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+        if printf '%s\n' "$IDENTITIES" | grep -q '"Douhua Bar Local Dev"'; then
+            SIGN_IDENTITY="Douhua Bar Local Dev"
+        elif printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
+            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+        elif printf '%s\n' "$IDENTITIES" | grep -q '"Apple Development:'; then
+            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+        fi
     fi
 fi
 
-if [[ -n "$SIGN_IDENTITY" ]]; then
+if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
     echo "▶ Signing $APP_BUNDLE with stable identity: $SIGN_IDENTITY..."
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
-    echo "▶ Signing $APP_BUNDLE (ad-hoc — run scripts/setup_signing_cert.sh once for persistent macOS TCC permissions)..."
+    echo "▶ Signing $APP_BUNDLE (ad-hoc)..."
     codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
