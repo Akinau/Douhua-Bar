@@ -1668,7 +1668,7 @@ private struct DouhuaBarTabView: View {
                                     get: { appState.settings.activeProfile.autoCollapseDelay },
                                     set: { appState.updateActiveProfileAutoCollapse(delay: $0) }
                                 ),
-                                in: 2...20,
+                                in: BarProfile.autoCollapseDelayRange,
                                 step: 1
                             )
                         }
@@ -1865,7 +1865,7 @@ private struct AutomationTabView: View {
                                 .onChange(of: profile.autoCollapseEnabled) { _, _ in appState.saveSettings() }
 
                             if profile.autoCollapseEnabled {
-                                Stepper(l10n.secondsSuffix(Int(profile.autoCollapseDelay)), value: $profile.autoCollapseDelay, in: 3...60, step: 1)
+                                Stepper(l10n.secondsSuffix(Int(profile.autoCollapseDelay)), value: $profile.autoCollapseDelay, in: BarProfile.autoCollapseDelayRange, step: 1)
                                     .onChange(of: profile.autoCollapseDelay) { _, _ in appState.saveSettings() }
                             }
 

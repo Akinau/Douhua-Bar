@@ -15,17 +15,23 @@ public final class PersistenceStore: Sendable {
         }
     }
 
-    public func load() -> DouhuaBarSettings {
+    public func loadWithRecovery() -> (settings: DouhuaBarSettings, backupURL: URL?) {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return DouhuaBarSettings.defaultSettings()
+            return (.defaultSettings(), nil)
         }
         do {
             let data = try Data(contentsOf: fileURL)
-            let decoder = JSONDecoder()
-            return try decoder.decode(DouhuaBarSettings.self, from: data)
+            return (try JSONDecoder().decode(DouhuaBarSettings.self, from: data), nil)
         } catch {
-            return DouhuaBarSettings.defaultSettings()
+            let backup = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("config.corrupt-\(Int(Date().timeIntervalSince1970)).json")
+            let copied = (try? FileManager.default.copyItem(at: fileURL, to: backup)) != nil
+            return (.defaultSettings(), copied ? backup : nil)
         }
+    }
+
+    public func load() -> DouhuaBarSettings {
+        loadWithRecovery().settings
     }
 
     public func save(_ settings: DouhuaBarSettings) throws {
@@ -165,9 +171,6 @@ public final class PersistenceStore: Sendable {
         var profile = updated.activeProfile
 
         // Parse Ice (`com.jordanbaird.Ice.plist`) defaults keys.
-        if let spacingOffset = raw["ItemSpacingOffset"] as? Int ?? raw["MenuBarItemSpacingOffset"] as? Int {
-            let _ = spacingOffset
-        }
         if let enableHover = raw["ShowOnHover"] as? Bool ?? raw["MouseOverMenuBarShowsItems"] as? Bool {
             updated.enableHoverTrigger = enableHover
         }

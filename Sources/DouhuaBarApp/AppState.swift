@@ -192,6 +192,10 @@ final class AppState {
     private var attemptedDriftHealBundlesForCurrentCycle: Set<String> = []
     private var lastConcealedSetForDriftCycle: Set<String> = []
     private var isRefreshingCatalog: Bool = false
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var reorderTail: Task<Void, Never>?
+    private var didShutdown = false
+    var failedHotkeySlots: Set<HotkeySlot> = []
     private var pendingRefreshNeedsSnapshots: Bool = false
     private var pendingRefreshIsExplicit: Bool = false
     private var bootstrapAttemptCountsByBundleLower: [String: Int] = [:]
@@ -229,7 +233,8 @@ final class AppState {
 
     init(store: PersistenceStore = PersistenceStore()) {
         self.store = store
-        self.settings = store.load()
+        let loaded = store.loadWithRecovery()
+        self.settings = loaded.settings
         DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
         self.diagnosticCaptureStatus = DiagnosticRecorder.shared.currentStatus()
         self.isLaunchAtLoginEnabled = launchAtLogin.isEnabled
@@ -245,6 +250,9 @@ final class AppState {
                 "topologyBundles": "\(self.persistedTopologyByBundleLower.count)"
             ]
         )
+        if let backup = loaded.backupURL {
+            statusBannerMessage = "⚠ 配置读取失败，原文件已备份为 \(backup.lastPathComponent)"
+        }
     }
 
     private func isBundleCurrentlyConcealed(_ bundleID: String) -> Bool {
@@ -672,6 +680,8 @@ final class AppState {
     }
 
     func shutdown() {
+        guard !didShutdown else { return }
+        didShutdown = true
         autoCollapseTask?.cancel()
         removeInlineOutsideClickMonitor()
         showForUpdatesTask?.cancel()
@@ -1016,11 +1026,17 @@ final class AppState {
             pendingRefreshNeedsSnapshots = pendingRefreshNeedsSnapshots || captureSnapshots
             if !isPeriodicIdleTick {
                 pendingRefreshIsExplicit = true
+                await withCheckedContinuation { refreshWaiters.append($0) }
             }
             return
         }
         isRefreshingCatalog = true
-        defer { isRefreshingCatalog = false }
+        defer {
+            isRefreshingCatalog = false
+            let waiters = refreshWaiters
+            refreshWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+        }
 
         var nextCapture = captureSnapshots
         var nextIsPeriodicIdle = isPeriodicIdleTick
@@ -2600,7 +2616,10 @@ final class AppState {
             settings.profiles[idx].autoCollapseEnabled = enabled
         }
         if let delay {
-            settings.profiles[idx].autoCollapseDelay = max(2.0, min(30.0, delay))
+            settings.profiles[idx].autoCollapseDelay = min(
+                max(delay, BarProfile.autoCollapseDelayRange.lowerBound),
+                BarProfile.autoCollapseDelayRange.upperBound
+            )
         }
         saveSettings()
         scheduleAutoCollapseIfNeeded()
@@ -3552,12 +3571,21 @@ final class AppState {
         performPhysicalMoveTask(item: item, to: targetSection, previousSavedSection: previousSavedSection)
     }
 
+    private func enqueueReorder(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = reorderTail
+        reorderTail = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+    }
+
     private func performPhysicalMoveTask(
         item: MenuBarItemSnapshot,
         to targetSection: MenuBarSection,
         previousSavedSection: MenuBarSection?
     ) {
-        Task {
+        enqueueReorder { [weak self] in
+            guard let self else { return }
             isReordering = true
             let nativeLease = (effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive)
                 ? nativeHidingService.beginGlobalSuspension(reason: "moveItem")
@@ -3672,7 +3700,8 @@ final class AppState {
             }
             return
         }
-        Task {
+        enqueueReorder { [weak self] in
+            guard let self else { return }
             isReordering = true
             let nativeLease = (effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive)
                 ? nativeHidingService.beginGlobalSuspension(reason: "shiftItem")
@@ -3759,7 +3788,8 @@ final class AppState {
             moveItem(dragged, to: target.section)
         } else if effectiveHidingEngine == .classicSpacer || (!dragged.isOffscreen && dragged.section == .alwaysShown) {
             let towardLeft = prevDraggedPos > prevTargetPos
-            Task {
+            enqueueReorder { [weak self] in
+                guard let self else { return }
                 isReordering = true
                 defer { isReordering = false }
                 let priorMode = displayMode
@@ -3784,7 +3814,8 @@ final class AppState {
         invalidateCatalogScanDetectors()
         catalogService.invalidateCaptureGeneration()
         catalogService.invalidateKnownEmptyPIDs()
-        Task {
+        enqueueReorder { [weak self] in
+            guard let self else { return }
             isReordering = true
             let nativeLease = (effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive)
                 ? nativeHidingService.beginGlobalSuspension(reason: "smartOrganize")
@@ -3883,6 +3914,8 @@ final class AppState {
     func importConfiguration(from url: URL) {
         do {
             let imported = try store.importSettings(from: url)
+            _ = try? store.saveRollingSnapshot(settings)
+            refreshSnapshots()
             self.settings = imported
             saveSettings()
             DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
@@ -4029,7 +4062,11 @@ final class AppState {
 
     func saveSettings() {
         settings.useNativeMacOS27Hiding = (settings.hidingEngine != .classicSpacer)
-        try? store.save(settings)
+        do {
+            try store.save(settings)
+        } catch {
+            statusBannerMessage = "⚠ 保存失败：\(error.localizedDescription)"
+        }
         syncNativeHidingIfNeeded()
         separatorEngine.applySettings(settings, mode: displayMode, focusMode: isFocusModeActive)
         toppingsService.syncEnabledToppings(settings.enabledToppings)
@@ -4900,19 +4937,24 @@ final class AppState {
     }
 
     func restoreSnapshot(_ snapshot: ConfigSnapshotMeta) {
-        if let loaded = try? store.importSettings(from: snapshot.url) {
+        do {
+            let loaded = try store.importSettings(from: snapshot.url)
             self.settings = loaded
             saveSettings()
             DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
             refreshDiagnosticCaptureStatus()
             statusBannerMessage = "✓ \(l10n.restoreSnapshotBtn): \(snapshot.filename)"
             Task { await applyProfileLayoutRulesIfPossible() }
+        } catch {
+            statusBannerMessage = "⚠ \(error.localizedDescription)"
         }
     }
 
     func importExternalOrganizerPlist(at url: URL) {
         do {
             let imported = try store.importFromExternalOrganizerPlist(at: url, into: settings)
+            _ = try? store.saveRollingSnapshot(settings)
+            refreshSnapshots()
             self.settings = imported
             saveSettings()
             statusBannerMessage = "✓ \(url.lastPathComponent)"
@@ -5052,7 +5094,9 @@ final class AppState {
             isFloatingBarVisible = false
             onRequestCloseManagementWindows?()
         case "reset":
-            resetMenuBarVisibility()
+            if confirmURLAction("重置菜单栏可见性") {
+                resetMenuBarVisibility()
+            }
         case "dumpcatalog":
             struct DumpRow: Codable {
                 let canonicalID: String
@@ -5088,23 +5132,24 @@ final class AppState {
             case "stop", "off", "disable":
                 setDiagnosticCaptureEnabled(false)
             case "clear":
-                clearDiagnosticLogs()
+                if confirmURLAction("清除诊断日志") {
+                    clearDiagnosticLogs()
+                }
             case "open":
                 openDiagnosticLogsDirectory()
             default:
-                let explicitPath = queryDict["path"].flatMap { raw -> URL? in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return nil }
-                    return URL(fileURLWithPath: trimmed)
-                }
-                let targetURL = explicitPath ?? DiagnosticService.defaultExportZipURL(logsDirectoryURL: DiagnosticRecorder.shared.logsDirectoryURL)
+                let targetURL = DiagnosticService.defaultExportZipURL(
+                    logsDirectoryURL: DiagnosticRecorder.shared.logsDirectoryURL
+                )
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     _ = await self.exportDiagnosticBundle(to: targetURL)
                 }
             }
         case "quit":
-            requestExplicitQuit()
+            if confirmURLAction("退出") {
+                requestExplicitQuit()
+            }
         case "preset":
             if let name = queryDict["name"],
                let match = settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) {
@@ -5131,6 +5176,15 @@ final class AppState {
         }
     }
 
+    private func confirmURLAction(_ name: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "允许外部链接执行“\(name)”吗？"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "允许")
+        NSApp.activate()
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func registerHotkeys() {
         hotkeyManager.updateShortcuts(
             commandBar: settings.commandBarHotkey,
@@ -5154,6 +5208,10 @@ final class AppState {
                 self?.toggleFocusMode()
             }
         )
+        failedHotkeySlots = hotkeyManager.failedSlots
+        if !failedHotkeySlots.isEmpty {
+            statusBannerMessage = "⚠ 部分全局快捷键注册失败（可能与其他应用冲突）"
+        }
     }
 
     func resetHotkeysToDefaults() {

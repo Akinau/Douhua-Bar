@@ -414,8 +414,12 @@ enum DiagnosticService {
             // Package with ditto
             let destDir = destinationZipURL.deletingLastPathComponent()
             try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destinationZipURL.path) {
-                try? fm.removeItem(at: destinationZipURL)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: destinationZipURL.path, isDirectory: &isDirectory) {
+                guard !isDirectory.boolValue, destinationZipURL.pathExtension.lowercased() == "zip" else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                try fm.removeItem(at: destinationZipURL)
             }
 
             let proc = Process()

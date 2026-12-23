@@ -390,15 +390,16 @@ final class ToppingsService {
         proc.arguments = ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]
         let pipe = Pipe()
         proc.standardOutput = pipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
+        let data: Data
         do {
             try proc.run()
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
         } catch {
             return []
         }
 
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard let output = String(data: data, encoding: .utf8) else { return [] }
 
         var results: [DevPortInfo] = []
@@ -588,15 +589,24 @@ final class ToppingsService {
         guard client >= 0 else { return nil }
         defer { Darwin.close(client) }
 
+        let flags = Darwin.fcntl(client, F_GETFL)
+        if flags >= 0 {
+            _ = Darwin.fcntl(client, F_SETFL, flags & ~O_NONBLOCK)
+        }
+
         var timeout = timeval(tv_sec: 0, tv_usec: 200_000)
         _ = withUnsafePointer(to: &timeout) { ptr in
             Darwin.setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
         }
 
+        var payload = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
-        let n = Darwin.read(client, &buf, buf.count)
-        guard n > 0 else { return nil }
-        let payload = Data(buf[0..<n])
+        while payload.count < 65_536 {
+            let n = Darwin.read(client, &buf, buf.count)
+            if n <= 0 { break }
+            payload.append(contentsOf: buf[0..<n])
+        }
+        guard !payload.isEmpty else { return nil }
         return try? JSONDecoder().decode(AgentStatusEntry.self, from: payload)
     }
 

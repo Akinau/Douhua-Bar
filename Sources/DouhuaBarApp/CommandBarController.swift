@@ -240,6 +240,9 @@ final class CommandBarController {
             guard let self, let panel = self.panel, panel.isVisible, event.window == panel, let appState = self.appState else {
                 return event
             }
+            if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() {
+                return event
+            }
             let entries = self.viewModel.entries(appState: appState)
             switch event.keyCode {
             case 53:

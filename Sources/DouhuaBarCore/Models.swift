@@ -732,6 +732,8 @@ public struct BarProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var itemSections: [String: MenuBarSection]
     public var itemOrder: [String]
     public var groups: [BarItemGroup]
+    public static let autoCollapseDelayRange: ClosedRange<Double> = 2...120
+
     public var autoCollapseEnabled: Bool
     public var autoCollapseDelay: Double
     public var preferFloatingBar: Bool
@@ -1026,17 +1028,16 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let profilesDecoded = try c.decodeIfPresent([BarProfile].self, forKey: .profiles)
-            ?? BarProfile.defaultProfiles()
-        let activeIdDecoded = try c.decodeIfPresent(UUID.self, forKey: .activeProfileId)
-            ?? profilesDecoded[0].id
+        let decoded = try c.decodeIfPresent([BarProfile].self, forKey: .profiles) ?? []
+        let profiles = decoded.isEmpty ? BarProfile.defaultProfiles() : decoded
+        let activeID = try c.decodeIfPresent(UUID.self, forKey: .activeProfileId) ?? profiles[0].id
 
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         self.layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .onDemand
-        self.profiles = profilesDecoded.isEmpty ? BarProfile.defaultProfiles() : profilesDecoded
-        self.activeProfileId = self.profiles.contains(where: { $0.id == activeIdDecoded })
-            ? activeIdDecoded
-            : self.profiles[0].id
+        self.profiles = profiles
+        self.activeProfileId = profiles.contains(where: { $0.id == activeID })
+            ? activeID
+            : profiles[0].id
         self.spacers = try c.decodeIfPresent([SpacerItemConfig].self, forKey: .spacers) ?? []
         self.triggers = try c.decodeIfPresent([AutomationTrigger].self, forKey: .triggers) ?? []
         self.mainIconStyle = try c.decodeIfPresent(MainIconStyle.self, forKey: .mainIconStyle) ?? .ellipsis

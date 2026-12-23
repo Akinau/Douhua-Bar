@@ -2907,4 +2907,32 @@ struct DouhuaBarCoreTests {
         )
         #expect(shiftedRight != widerPill)
     }
+
+    @Test("PersistenceStore.loadWithRecovery backs up corrupt JSON and empty profiles decode safely")
+    func corruptConfigBackupAndEmptyProfilesSafeDecode() throws {
+        // 1. Empty profiles array with missing activeProfileId must not crash
+        let emptyProfilesJSON = Data(#"{"profiles":[]}"#.utf8)
+        let decoded = try JSONDecoder().decode(DouhuaBarSettings.self, from: emptyProfilesJSON)
+        #expect(!decoded.profiles.isEmpty)
+        #expect(decoded.profiles.contains(where: { $0.id == decoded.activeProfileId }))
+        #expect(BarProfile.autoCollapseDelayRange == 2...120)
+
+        // 2. Corrupt config file must be backed up before returning defaults
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DouhuaBarCorruptRecovery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let configURL = tempDir.appendingPathComponent("config.v1.json")
+        try Data("{not valid json".utf8).write(to: configURL)
+
+        let store = PersistenceStore(fileURL: configURL)
+        let recovery = store.loadWithRecovery()
+        #expect(recovery.backupURL != nil)
+        if let backupURL = recovery.backupURL {
+            #expect(FileManager.default.fileExists(atPath: backupURL.path))
+            #expect(backupURL.lastPathComponent.hasPrefix("config.corrupt-"))
+        }
+        #expect(!recovery.settings.profiles.isEmpty)
+    }
 }

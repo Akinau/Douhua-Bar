@@ -16,6 +16,7 @@ final class GlobalHotkeyManager {
     private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
     private var eventHandlerRef: EventHandlerRef?
     private var handlers: [HotkeySlot: @MainActor () -> Void] = [:]
+    private(set) var failedSlots: Set<HotkeySlot> = []
 
     private nonisolated let signature: OSType = 0x44484252 // 'DHBR'
 
@@ -54,6 +55,7 @@ final class GlobalHotkeyManager {
             UnregisterEventHotKey(ref)
         }
         hotKeyRefs.removeAll()
+        failedSlots.removeAll()
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
@@ -61,6 +63,7 @@ final class GlobalHotkeyManager {
     }
 
     private func register(slot: HotkeySlot, combo: ShortcutKeyCombo) {
+        failedSlots.remove(slot)
         if let existing = hotKeyRefs[slot] {
             UnregisterEventHotKey(existing)
             hotKeyRefs.removeValue(forKey: slot)
@@ -80,6 +83,8 @@ final class GlobalHotkeyManager {
         )
         if status == noErr, let ref {
             hotKeyRefs[slot] = ref
+        } else {
+            failedSlots.insert(slot)
         }
     }
 
