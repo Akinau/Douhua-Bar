@@ -2046,6 +2046,7 @@ private struct HotkeysTabView: View {
             ("toggleFocusMode", appState.settings.toggleFocusModeHotkey)
         ]
         let conflictingIDs = HotkeyConflictDetector.conflictingIdentifiers(in: bindings)
+            .union(appState.failedHotkeySlots.map { "\($0)" })
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {

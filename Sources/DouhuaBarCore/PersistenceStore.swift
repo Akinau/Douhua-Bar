@@ -15,18 +15,18 @@ public final class PersistenceStore: Sendable {
         }
     }
 
-    public func loadWithRecovery() -> (settings: DouhuaBarSettings, backupURL: URL?) {
+    public func loadWithRecovery() -> (settings: DouhuaBarSettings, backupURL: URL?, failed: Bool) {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return (.defaultSettings(), nil)
+            return (.defaultSettings(), nil, false)
         }
         do {
             let data = try Data(contentsOf: fileURL)
-            return (try JSONDecoder().decode(DouhuaBarSettings.self, from: data), nil)
+            return (try JSONDecoder().decode(DouhuaBarSettings.self, from: data), nil, false)
         } catch {
             let backup = fileURL.deletingLastPathComponent()
-                .appendingPathComponent("config.corrupt-\(Int(Date().timeIntervalSince1970)).json")
+                .appendingPathComponent("config.corrupt-\(UUID().uuidString).json")
             let copied = (try? FileManager.default.copyItem(at: fileURL, to: backup)) != nil
-            return (.defaultSettings(), copied ? backup : nil)
+            return (.defaultSettings(), copied ? backup : nil, true)
         }
     }
 

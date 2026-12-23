@@ -2395,6 +2395,15 @@ final class MenuBarCatalogService {
         staleGlyphCanonicalIDs.contains(canonicalID)
     }
 
+    func markGlyphsStale(for ids: [String], olderThan age: TimeInterval) {
+        let now = Date()
+        for id in ids where snapshotCacheByCanonicalID[id] != nil {
+            if now.timeIntervalSince(lastCapturedAtByCanonicalID[id] ?? .distantPast) >= age {
+                staleGlyphCanonicalIDs.insert(id)
+            }
+        }
+    }
+
     func hasFreshCachedGlyph(forBundleID bundleID: String) -> Bool {
         guard !bundleID.isEmpty else { return false }
         let prefix = "\(bundleID)::"

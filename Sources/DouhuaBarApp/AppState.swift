@@ -195,6 +195,8 @@ final class AppState {
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var reorderTail: Task<Void, Never>?
     private var didShutdown = false
+    private var isConfirmingURLAction = false
+    private var pendingLoadFailureMessage: String?
     var failedHotkeySlots: Set<HotkeySlot> = []
     private var pendingRefreshNeedsSnapshots: Bool = false
     private var pendingRefreshIsExplicit: Bool = false
@@ -250,8 +252,8 @@ final class AppState {
                 "topologyBundles": "\(self.persistedTopologyByBundleLower.count)"
             ]
         )
-        if let backup = loaded.backupURL {
-            statusBannerMessage = "⚠ 配置读取失败，原文件已备份为 \(backup.lastPathComponent)"
+        if loaded.failed {
+            pendingLoadFailureMessage = l10n.configCorrupt(loaded.backupURL?.lastPathComponent)
         }
     }
 
@@ -677,6 +679,15 @@ final class AppState {
         }
 
         startLightweightRefreshLoop()
+        if let message = pendingLoadFailureMessage {
+            pendingLoadFailureMessage = nil
+            Task { @MainActor in
+                let alert = NSAlert()
+                alert.messageText = message
+                NSApp.activate()
+                alert.runModal()
+            }
+        }
     }
 
     func shutdown() {
@@ -1737,6 +1748,10 @@ final class AppState {
                 guard let self else { return }
                 await self.refreshCatalog(captureSnapshots: true)
                 guard !Task.isCancelled else { return }
+                self.catalogService.markGlyphsStale(
+                    for: self.currentlyHiddenBarItems(includeAlwaysHidden: true).map(\.key.canonicalID),
+                    olderThan: 20
+                )
                 await self.bootstrapMissingHiddenGlyphsIfNeeded(forceRecaptureAll: false, allowGlobalSuspensionPass: false)
                 self.hasRefreshedHiddenGlyphsThisSession = true
             }
@@ -2119,7 +2134,7 @@ final class AppState {
                         return true
                     }
                     if !captureCandidates.isEmpty {
-                        let preMissingCount = captureCandidates.filter { liveSnapshotIfAvailable(for: $0) == nil }.count
+                        let preCount = captureCandidates.filter(itemNeedsBootstrapCapture).count
                         _ = await catalogService.refreshSnapshotsIfAuthorized(
                             for: captureCandidates,
                             enabled: true,
@@ -2131,8 +2146,8 @@ final class AppState {
                                 self?.catalogService.liveOnscreenBounds(for: captureCandidates) ?? [:]
                             }
                         )
-                        let postMissingCount = captureCandidates.filter { liveSnapshotIfAvailable(for: $0) == nil }.count
-                        if forceRecaptureAll || postMissingCount < preMissingCount {
+                        let postCount = captureCandidates.filter(itemNeedsBootstrapCapture).count
+                        if forceRecaptureAll || postCount < preCount {
                             capturedAny = true
                         }
                     }
@@ -2262,7 +2277,7 @@ final class AppState {
                         return true
                     }
                     if !captureCandidates.isEmpty {
-                        let preMissingCount = captureCandidates.filter { liveSnapshotIfAvailable(for: $0) == nil }.count
+                        let preCount = captureCandidates.filter(itemNeedsBootstrapCapture).count
                         _ = await catalogService.refreshSnapshotsIfAuthorized(
                             for: captureCandidates,
                             enabled: true,
@@ -2274,8 +2289,8 @@ final class AppState {
                                 self?.catalogService.liveOnscreenBounds(for: captureCandidates) ?? [:]
                             }
                         )
-                        let postMissingCount = captureCandidates.filter { liveSnapshotIfAvailable(for: $0) == nil }.count
-                        if forceRecaptureAll || postMissingCount < preMissingCount {
+                        let postCount = captureCandidates.filter(itemNeedsBootstrapCapture).count
+                        if forceRecaptureAll || postCount < preCount {
                             capturedAny = true
                         }
                     }
@@ -2317,7 +2332,7 @@ final class AppState {
                 var seen = Set<String>()
                 var ordered: [String] = []
                 for item in hiddenItems where !item.isSystemItem && !item.bundleIdentifier.isEmpty {
-                    let needsCapture = forceRecaptureAll || (liveSnapshotIfAvailable(for: item) == nil)
+                    let needsCapture = forceRecaptureAll || itemNeedsBootstrapCapture(item)
                     guard needsCapture, !seen.contains(item.bundleIdentifier) else { continue }
                     seen.insert(item.bundleIdentifier)
                     ordered.append(item.bundleIdentifier)
@@ -3571,12 +3586,15 @@ final class AppState {
         performPhysicalMoveTask(item: item, to: targetSection, previousSavedSection: previousSavedSection)
     }
 
-    private func enqueueReorder(_ operation: @escaping @MainActor () async -> Void) {
+    @discardableResult
+    private func enqueueReorder(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
         let previous = reorderTail
-        reorderTail = Task { @MainActor in
+        let task = Task { @MainActor in
             await previous?.value
             await operation()
         }
+        reorderTail = task
+        return task
     }
 
     private func performPhysicalMoveTask(
@@ -3893,9 +3911,11 @@ final class AppState {
         } else if targetProfile.preferFloatingBar && settings.startCollapsedOnLaunch && displayMode != .collapsed {
             displayMode = .collapsed
         }
-        saveSettings()
+        let saved = saveSettings()
         scheduleAutoCollapseIfNeeded()
-        statusBannerMessage = "\(l10n.menuSwitchProfile): \(settings.activeProfile.name)"
+        if saved {
+            statusBannerMessage = "\(l10n.menuSwitchProfile): \(settings.activeProfile.name)"
+        }
 
         Task {
             await applyProfileLayoutRulesIfPossible()
@@ -3917,10 +3937,12 @@ final class AppState {
             _ = try? store.saveRollingSnapshot(settings)
             refreshSnapshots()
             self.settings = imported
-            saveSettings()
+            let saved = saveSettings()
             DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
             refreshDiagnosticCaptureStatus()
-            statusBannerMessage = "✓ \(l10n.importProfilesBtn)"
+            if saved {
+                statusBannerMessage = "✓ \(l10n.importProfilesBtn)"
+            }
             Task { await applyProfileLayoutRulesIfPossible() }
         } catch {
             statusBannerMessage = "⚠ \(error.localizedDescription)"
@@ -4060,12 +4082,14 @@ final class AppState {
         saveSettings()
     }
 
-    func saveSettings() {
+    @discardableResult
+    func saveSettings() -> Bool {
         settings.useNativeMacOS27Hiding = (settings.hidingEngine != .classicSpacer)
+        var saveError: Error?
         do {
             try store.save(settings)
         } catch {
-            statusBannerMessage = "⚠ 保存失败：\(error.localizedDescription)"
+            saveError = error
         }
         syncNativeHidingIfNeeded()
         separatorEngine.applySettings(settings, mode: displayMode, focusMode: isFocusModeActive)
@@ -4084,6 +4108,10 @@ final class AppState {
         )
         registerHotkeys()
         updateMenuBarStylingOverlay(boundaries: separatorEngine.currentBoundaries())
+        if let saveError {
+            statusBannerMessage = l10n.saveFailed(saveError.localizedDescription)
+        }
+        return saveError == nil
     }
 
     private func syncLiveRightOfToggleSectionsToActiveProfile() {
@@ -4939,11 +4967,15 @@ final class AppState {
     func restoreSnapshot(_ snapshot: ConfigSnapshotMeta) {
         do {
             let loaded = try store.importSettings(from: snapshot.url)
+            _ = try? store.saveRollingSnapshot(settings)
+            refreshSnapshots()
             self.settings = loaded
-            saveSettings()
+            let saved = saveSettings()
             DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
             refreshDiagnosticCaptureStatus()
-            statusBannerMessage = "✓ \(l10n.restoreSnapshotBtn): \(snapshot.filename)"
+            if saved {
+                statusBannerMessage = "✓ \(l10n.restoreSnapshotBtn): \(snapshot.filename)"
+            }
             Task { await applyProfileLayoutRulesIfPossible() }
         } catch {
             statusBannerMessage = "⚠ \(error.localizedDescription)"
@@ -4956,8 +4988,10 @@ final class AppState {
             _ = try? store.saveRollingSnapshot(settings)
             refreshSnapshots()
             self.settings = imported
-            saveSettings()
-            statusBannerMessage = "✓ \(url.lastPathComponent)"
+            let saved = saveSettings()
+            if saved {
+                statusBannerMessage = "✓ \(url.lastPathComponent)"
+            }
             Task { await applyProfileLayoutRulesIfPossible() }
         } catch {
             statusBannerMessage = "⚠ \(error.localizedDescription)"
@@ -5094,7 +5128,7 @@ final class AppState {
             isFloatingBarVisible = false
             onRequestCloseManagementWindows?()
         case "reset":
-            if confirmURLAction("重置菜单栏可见性") {
+            if confirmURLAction(l10n.urlActionReset) {
                 resetMenuBarVisibility()
             }
         case "dumpcatalog":
@@ -5132,7 +5166,7 @@ final class AppState {
             case "stop", "off", "disable":
                 setDiagnosticCaptureEnabled(false)
             case "clear":
-                if confirmURLAction("清除诊断日志") {
+                if confirmURLAction(l10n.urlActionClearLogs) {
                     clearDiagnosticLogs()
                 }
             case "open":
@@ -5147,7 +5181,7 @@ final class AppState {
                 }
             }
         case "quit":
-            if confirmURLAction("退出") {
+            if confirmURLAction(l10n.urlActionQuit) {
                 requestExplicitQuit()
             }
         case "preset":
@@ -5177,10 +5211,14 @@ final class AppState {
     }
 
     private func confirmURLAction(_ name: String) -> Bool {
+        guard !isConfirmingURLAction else { return false }
+        isConfirmingURLAction = true
+        defer { isConfirmingURLAction = false }
+
         let alert = NSAlert()
-        alert.messageText = "允许外部链接执行“\(name)”吗？"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "允许")
+        alert.messageText = l10n.urlConfirmTitle(name)
+        alert.addButton(withTitle: l10n.cancelBtn)
+        alert.addButton(withTitle: l10n.allowBtn)
         NSApp.activate()
         return alert.runModal() == .alertSecondButtonReturn
     }
@@ -5210,7 +5248,7 @@ final class AppState {
         )
         failedHotkeySlots = hotkeyManager.failedSlots
         if !failedHotkeySlots.isEmpty {
-            statusBannerMessage = "⚠ 部分全局快捷键注册失败（可能与其他应用冲突）"
+            statusBannerMessage = l10n.hotkeyRegisterFailed
         }
     }
 
@@ -5842,7 +5880,9 @@ final class AppState {
                         }
                         let trappedOffscreen = matchedItems.isEmpty || matchedItems.allSatisfy(\.isOffscreen)
                         if desiredSection == .alwaysShown && trappedOffscreen {
-                            await self.reconcileNewlyLaunchedAppItems(pid: pid, bundleID: bundleID, targetSection: .alwaysShown)
+                            await self.enqueueReorder { [weak self] in
+                                await self?.reconcileNewlyLaunchedAppItems(pid: pid, bundleID: bundleID, targetSection: .alwaysShown)
+                            }.value
                             return
                         }
                         if desiredSection != .alwaysShown,

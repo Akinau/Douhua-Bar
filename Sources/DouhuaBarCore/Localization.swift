@@ -701,4 +701,24 @@ public struct L10n: Sendable, Equatable {
     public func diagExportFailedBanner(_ reason: String) -> String {
         pick("导出诊断包失败：\(reason)", "診断パックの書き出しに失敗：\(reason)", "Diagnostic export failed: \(reason)")
     }
+    public var cancelBtn: String { pick("取消", "キャンセル", "Cancel") }
+    public var allowBtn: String { pick("允许", "許可", "Allow") }
+    public var urlActionReset: String { pick("重置菜单栏", "メニューバーのリセット", "Reset menu bar") }
+    public var urlActionClearLogs: String { pick("清除诊断日志", "診断ログの消去", "Clear diagnostic logs") }
+    public var urlActionQuit: String { pick("退出应用", "アプリの終了", "Quit app") }
+    public var hotkeyRegisterFailed: String {
+        pick("部分全局快捷键注册失败", "一部のショートカットを登録できませんでした", "Some shortcuts could not be registered")
+    }
+    public func urlConfirmTitle(_ action: String) -> String {
+        pick("允许外部链接执行“\(action)”吗？", "外部リンクによる「\(action)」を許可しますか？", "Allow an external link to run “\(action)”?")
+    }
+    public func saveFailed(_ reason: String) -> String {
+        pick("⚠ 保存失败：\(reason)", "⚠ 保存に失敗しました：\(reason)", "⚠ Save failed: \(reason)")
+    }
+    public func configCorrupt(_ backup: String?) -> String {
+        if let backup {
+            return pick("配置读取失败，原文件已备份为 \(backup)", "設定を読み込めません。\(backup) にバックアップしました", "Settings could not be read. Backed up as \(backup)")
+        }
+        return pick("配置读取失败，且备份失败", "設定の読み込みとバックアップに失敗しました", "Settings could not be read or backed up")
+    }
 }

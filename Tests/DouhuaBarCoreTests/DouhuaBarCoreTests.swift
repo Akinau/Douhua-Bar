@@ -2928,11 +2928,17 @@ struct DouhuaBarCoreTests {
 
         let store = PersistenceStore(fileURL: configURL)
         let recovery = store.loadWithRecovery()
+        #expect(recovery.failed == true)
         #expect(recovery.backupURL != nil)
         if let backupURL = recovery.backupURL {
             #expect(FileManager.default.fileExists(atPath: backupURL.path))
             #expect(backupURL.lastPathComponent.hasPrefix("config.corrupt-"))
         }
         #expect(!recovery.settings.profiles.isEmpty)
+
+        // 3. Localized URL confirm & corrupt config strings in Japanese
+        let ja = L10n(language: .ja)
+        #expect(ja.cancelBtn == "キャンセル")
+        #expect(ja.urlConfirmTitle(ja.urlActionReset).contains("メニューバーのリセット"))
     }
 }
