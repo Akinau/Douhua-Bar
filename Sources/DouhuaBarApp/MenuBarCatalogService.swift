@@ -265,6 +265,9 @@ final class MenuBarCatalogService {
     /// every few seconds while still refreshing when real state or width changes.
     private var lastCapturedSignatureByCanonicalID: [String: String] = [:]
     private var pendingSignatureByCanonicalID: [String: String] = [:]
+    /// Canonical IDs whose cached glyph was retained as a non-blank fallback after app termination,
+    /// but must be recaptured as soon as the relaunched app's icon appears onscreen.
+    private var staleGlyphCanonicalIDs: Set<String> = []
 
     static func visualSignature(of item: MenuBarItemSnapshot) -> String {
         MenuBarVisualSignatureNormalizer.normalizedSignature(
@@ -357,13 +360,24 @@ final class MenuBarCatalogService {
 
     func pruneTransientCaches(forTerminatedBundleID bundleID: String?) {
         guard let bundleID, !bundleID.isEmpty else { return }
-        let prefix = "\(bundleID)::"
-        phase2MissCooldownByCanonicalID = phase2MissCooldownByCanonicalID.filter { key, _ in
-            if key == bundleID || key.hasPrefix(prefix) {
-                return false
+        let matchesBundle: (String) -> Bool = { key in
+            if key == bundleID || key.hasPrefix("\(bundleID)::") {
+                return true
             }
             let keyBundle = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
-            return keyBundle.isEmpty || !BundleIdentityMatcher.isDirectCompanionHelper(keyBundle, bundleID)
+            return !keyBundle.isEmpty && BundleIdentityMatcher.isDirectCompanionHelper(keyBundle, bundleID)
+        }
+        phase2MissCooldownByCanonicalID = phase2MissCooldownByCanonicalID.filter { !matchesBundle($0.key) }
+        // Keep cached glyph image as a non-blank fallback, but mark it stale so relaunching the app
+        // immediately earns launch-capture grace and recaptures its updated icon/badge.
+        for key in snapshotCacheByCanonicalID.keys where matchesBundle(key) {
+            staleGlyphCanonicalIDs.insert(key)
+        }
+        for key in Array(lastCapturedAtByCanonicalID.keys) where matchesBundle(key) {
+            lastCapturedAtByCanonicalID.removeValue(forKey: key)
+        }
+        for key in Array(lastCapturedSignatureByCanonicalID.keys) where matchesBundle(key) {
+            lastCapturedSignatureByCanonicalID.removeValue(forKey: key)
         }
         let stillRunning = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains { !$0.isTerminated }
         if !stillRunning {
@@ -1198,7 +1212,10 @@ final class MenuBarCatalogService {
         self.lastOverflowIndicatorMinX = overflowIndicatorX
         self.lastOverflowIndicatorFrames = overflowFrames
         let compactLiveActivityFrames = liveActivityFrames.filter { $0.width <= MenuBarLiveActivityClassifier.defaultCompactPillMaxWidth && $0.height <= MenuBarLiveActivityClassifier.defaultMenuBarMaxHeight }
-        let newLiveActivitySig = "\(liveActivityIsExpanded)|" + compactLiveActivityFrames.map { "\(Int(($0.minX / 8.0).rounded()))x\(Int(($0.width / 8.0).rounded()))" }.sorted().joined(separator: ",")
+        let newLiveActivitySig = MenuBarLiveActivityClassifier.stateSignature(
+            isExpanded: liveActivityIsExpanded,
+            compactFrames: compactLiveActivityFrames
+        )
         if !self.lastLiveActivitySignature.isEmpty && newLiveActivitySig != self.lastLiveActivitySignature {
             self.liveActivityTransitionUntil = Date().addingTimeInterval(liveActivityTransitionCooldown)
             _ = captureGenerationGate.advance()
@@ -1279,10 +1296,10 @@ final class MenuBarCatalogService {
             !$0.isOffscreen && $0.bounds.width > 1.5 && $0.bounds.width <= 280
                 && (forceRecapture
                     || snapshotCacheByCanonicalID[$0.key.canonicalID] == nil
-                    || (allowPeriodicOnscreenRefresh && (
-                        needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 180.0)
-                        || hasVisualSignatureChangedEligibleForRecapture($0, now: now)
-                    )))
+                    || staleGlyphCanonicalIDs.contains($0.key.canonicalID)
+                    || hasVisualSignatureChangedEligibleForRecapture($0, now: now)
+                    || (allowPeriodicOnscreenRefresh
+                        && needsFreshGlyph(for: $0.key.canonicalID, maxAgeSeconds: 180.0)))
         }
         for item in onscreenItems {
             pendingSignatureByCanonicalID[item.key.canonicalID] = Self.visualSignature(of: item)
@@ -1382,20 +1399,21 @@ final class MenuBarCatalogService {
 
         for (idx, item) in onscreenItems.enumerated() {
             let r = item.bounds.cgRect
+            var isCleanlyLeftOfNotch = false
             if let notch = notchMinXByScreen.first(where: { r.midX >= $0.minX && r.midX <= $0.maxX }) {
-                if stripDecision == .allowUncachedTargetedCompatOnly {
-                    let intersectsPhysicalNotch = r.minX < notch.notchRightX + 4.0 && r.maxX > notch.notchLeftX - 2.0
-                    let tooFarLeft = r.minX < 4.0
-                    if intersectsPhysicalNotch || tooFarLeft {
-                        obstructedSnapshotIDs.insert(item.id)
-                        continue
-                    }
-                } else if r.minX < notch.notchRightX + 6.0 {
+                let intersectsPhysicalNotch = r.minX < notch.notchRightX + 4.0 && r.maxX > notch.notchLeftX - 2.0
+                if intersectsPhysicalNotch || r.minX < 4.0 {
                     obstructedSnapshotIDs.insert(item.id)
                     continue
                 }
+                if r.maxX <= notch.notchLeftX - 2.0 {
+                    // Icon sits cleanly on the left side of the physical notch (on macOS 27, expanded status
+                    // items take over the left menu strip cleanly without app menus overlapping them).
+                    isCleanlyLeftOfNotch = true
+                }
             }
             if stripDecision != .allowUncachedTargetedCompatOnly,
+               !isCleanlyLeftOfNotch,
                let overflowX, overflowX > 20.0, Double(r.minX) < overflowRightEdge + 4.0 {
                 obstructedSnapshotIDs.insert(item.id)
                 continue
@@ -1480,14 +1498,13 @@ final class MenuBarCatalogService {
             if stripDecision != .blockAll {
                 for item in onscreenItems where !capturedCanonicalIDs.contains(item.key.canonicalID) && !obstructedSnapshotIDs.contains(item.id) {
                     if stripDecision == .allowUncachedRightOfOverflowOnly {
-                        // `onscreenItems` already contains only items that need a fresh glyph (stale / changed
-                        // visual signature), so refresh anything that sits safely right of `<<` and the notch.
-                        if let overflowX, overflowX > 20.0, Double(item.bounds.x) < overflowRightEdge + 4.0 {
-                            continue
-                        }
+                        // `onscreenItems` already filtered out obstructed items (physical notch, app menus,
+                        // overflow chevrons, and Live Activity). Allow both right-of-overflow items AND items
+                        // sitting cleanly to the left of the physical notch.
                         let r = item.bounds.cgRect
-                        if let notch = notchMinXByScreen.first(where: { r.midX >= $0.minX && r.midX <= $0.maxX }),
-                           Double(r.minX) < Double(notch.notchRightX) + 6.0 {
+                        let notchForItem = notchMinXByScreen.first(where: { r.midX >= $0.minX && r.midX <= $0.maxX })
+                        let isCleanlyLeftOfNotch = notchForItem.map { r.maxX <= $0.notchLeftX - 2.0 } ?? false
+                        if !isCleanlyLeftOfNotch, let overflowX, overflowX > 20.0, Double(item.bounds.x) < overflowRightEdge + 4.0 {
                             continue
                         }
                     } else if stripDecision == .allowUncachedTargetedCompatOnly {
@@ -1686,6 +1703,7 @@ final class MenuBarCatalogService {
                     )
                     nsImage.isTemplate = item.isTemplate
                     snapshotCacheByCanonicalID[item.canonicalID] = nsImage
+                    staleGlyphCanonicalIDs.remove(item.canonicalID)
                     lastCapturedAtByCanonicalID[item.canonicalID] = capturedAt
                     if let sig = pendingSignatureByCanonicalID.removeValue(forKey: item.canonicalID) {
                         lastCapturedSignatureByCanonicalID[item.canonicalID] = sig
@@ -2239,17 +2257,28 @@ final class MenuBarCatalogService {
 
     func needsFreshGlyph(for canonicalID: String, maxAgeSeconds: TimeInterval) -> Bool {
         guard snapshotCacheByCanonicalID[canonicalID] != nil else { return true }
+        if staleGlyphCanonicalIDs.contains(canonicalID) { return true }
         guard let last = lastCapturedAtByCanonicalID[canonicalID] else { return true }
         return Date().timeIntervalSince(last) >= maxAgeSeconds
     }
 
     func hasVisualSignatureChanged(_ item: MenuBarItemSnapshot) -> Bool {
-        guard let last = lastCapturedSignatureByCanonicalID[item.key.canonicalID] else { return false }
-        return last != Self.visualSignature(of: item)
+        let key = item.key.canonicalID
+        if staleGlyphCanonicalIDs.contains(key) { return true }
+        if let last = lastCapturedSignatureByCanonicalID[key] {
+            return last != Self.visualSignature(of: item)
+        }
+        // For disk-loaded glyphs with no in-session capture signature yet, detect live width changes
+        // (e.g. unread badge appearing or clearing) against the cached image width.
+        if let cached = snapshotCacheByCanonicalID[key], item.bounds.width > 1.5 {
+            return abs(Double(cached.size.width) - item.bounds.width) >= 4.0
+        }
+        return false
     }
 
     func hasVisualSignatureChangedEligibleForRecapture(_ item: MenuBarItemSnapshot, now: Date = Date()) -> Bool {
         guard hasVisualSignatureChanged(item) else { return false }
+        if staleGlyphCanonicalIDs.contains(item.key.canonicalID) { return true }
         guard let lastCaptured = lastCapturedAtByCanonicalID[item.key.canonicalID] else { return true }
         return now.timeIntervalSince(lastCaptured) >= dynamicRecaptureMinInterval
     }
@@ -2351,6 +2380,25 @@ final class MenuBarCatalogService {
         guard !bundleID.isEmpty else { return false }
         let prefix = "\(bundleID)::"
         for key in snapshotCacheByCanonicalID.keys {
+            if key == bundleID || key.hasPrefix(prefix) {
+                return true
+            }
+            let keyBundle = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
+            if !keyBundle.isEmpty && BundleIdentityMatcher.isDirectCompanionHelper(keyBundle, bundleID) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isGlyphStale(for canonicalID: String) -> Bool {
+        staleGlyphCanonicalIDs.contains(canonicalID)
+    }
+
+    func hasFreshCachedGlyph(forBundleID bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        let prefix = "\(bundleID)::"
+        for key in snapshotCacheByCanonicalID.keys where !staleGlyphCanonicalIDs.contains(key) {
             if key == bundleID || key.hasPrefix(prefix) {
                 return true
             }

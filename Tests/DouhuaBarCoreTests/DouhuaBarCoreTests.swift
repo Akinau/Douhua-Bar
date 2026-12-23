@@ -59,7 +59,8 @@ struct DouhuaBarCoreTests {
         #expect(decoded.hideMainStatusIcon == false)
         #expect(decoded.enableOverflowProtection == true)
         #expect(decoded.menuBarStyling.style == .separatePills)
-        #expect(decoded.showForUpdates.isEnabled == true)
+        #expect(decoded.showForUpdates.isEnabled == false)
+        #expect(decoded.enableHoverTrigger == false)
         #expect(decoded.toggleOrganizeHotkey == .defaultToggleOrganize)
         #expect(decoded.toggleFocusModeHotkey == .defaultToggleFocusMode)
         #expect(decoded.menuBarQuickHideGesture == .optionRightClick)
@@ -661,13 +662,14 @@ struct DouhuaBarCoreTests {
             isSystemItem: true
         )
 
-        // 1. Crowded bar (leftmost x=860 vs leftBarrierX=850 -> remaining=10pt < 36pt):
-        // should conceal .hidden (ClashX) before .alwaysShown (Lemon), never touching protected NewApp or Clock.
+        // 1. Severely crowded bar (leftmost x=860 vs leftBarrierX=900 -> remaining=-40pt):
+        // should conceal .hidden (ClashX, +62pt -> 22pt < 28pt target) then cascade to .alwaysShown (Lemon),
+        // never touching protected NewApp or Clock.
         let overflowed = NativeOverflowPlanner.computeAutomaticOverflowBundles(
             visibleItems: [clashHidden, lemonShown, defenderShown, newAppShown, clockSystem],
             allItems: [clashHidden, lemonShown, defenderShown, newAppShown, clockSystem],
             sawSystemOverflowIndicator: true,
-            leftBarrierX: 850.0,
+            leftBarrierX: 900.0,
             screenMaxX: 1800.0,
             existingOverflowBundles: [],
             protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(["com.example.NewApp", own])
@@ -677,12 +679,13 @@ struct DouhuaBarCoreTests {
         #expect(!overflowed.contains("com.example.NewApp"))
         #expect(!overflowed.contains("com.apple.controlcenter"))
 
-        // 2. Proactive room-making when a new app is about to launch (+36pt incoming, remaining=60pt < 72pt):
+        // 2. Proactive room-making only when remaining space is genuinely tight (< 12 + incoming):
+        // With leftBarrierX=880 and lemon at x=920 (remaining=40pt), +36pt incoming needs 48pt -> conceals Lemon.
         let proactiveOverflow = NativeOverflowPlanner.computeAutomaticOverflowBundles(
             visibleItems: [lemonShown, defenderShown, clockSystem],
             allItems: [lemonShown, defenderShown, clockSystem],
             sawSystemOverflowIndicator: false,
-            leftBarrierX: 860.0,
+            leftBarrierX: 880.0,
             screenMaxX: 1800.0,
             existingOverflowBundles: [],
             protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(["org.p0deje.Maccy", own]),
@@ -691,8 +694,22 @@ struct DouhuaBarCoreTests {
         #expect(proactiveOverflow.contains("com.tencent.LemonMonitor"))
         #expect(!proactiveOverflow.contains("org.p0deje.Maccy"))
 
-        // 3. Anti-flap hysteresis: once Lemon is concealed (remaining=990-900=90pt), remaining - 74pt = 16pt < 104pt,
-        // so it stays concealed across subsequent polls; it restores only once >= 104pt headroom exists (leftBarrierX=800 -> 190-74=116pt).
+        // 2b. Non-crowded bar (e.g. 47pt left of Live Activity pill, no system overflow) must NOT falsely hide alwaysShown apps:
+        let nonCrowdedOverflow = NativeOverflowPlanner.computeAutomaticOverflowBundles(
+            visibleItems: [lemonShown, defenderShown, clockSystem],
+            allItems: [lemonShown, defenderShown, clockSystem],
+            sawSystemOverflowIndicator: false,
+            leftBarrierX: 873.0, // 920 - 873 = 47pt remaining (>= 12pt)
+            screenMaxX: 1800.0,
+            existingOverflowBundles: [],
+            protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union([own]),
+            expectedIncomingItemWidth: 0
+        )
+        #expect(nonCrowdedOverflow.isEmpty)
+
+        // 3. Anti-flap hysteresis without deadlock: once Lemon (64pt + 10pt = 74pt span) is concealed,
+        // if remaining=990-900=90pt -> restoring leaves 16pt (< 24pt restoreMinHeadroom), so it stays concealed;
+        // once restoring leaves >= 24pt (leftBarrierX=885 -> 105-74=31pt >= 24pt), it automatically restores!
         let heldOverflow = NativeOverflowPlanner.computeAutomaticOverflowBundles(
             visibleItems: [defenderShown, clockSystem],
             allItems: [lemonShown, defenderShown, clockSystem],
@@ -709,7 +726,7 @@ struct DouhuaBarCoreTests {
             visibleItems: [defenderShown, clockSystem],
             allItems: [lemonShown, defenderShown, clockSystem],
             sawSystemOverflowIndicator: false,
-            leftBarrierX: 800.0,
+            leftBarrierX: 885.0,
             screenMaxX: 1800.0,
             existingOverflowBundles: ["com.tencent.LemonMonitor"],
             protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union([own]),
@@ -2864,5 +2881,30 @@ struct DouhuaBarCoreTests {
             width: 22.0
         )
         #expect(focusSleep != focusWork)
+    }
+
+    @Test("MenuBarLiveActivityClassifier.stateSignature ignores horizontal shifts while detecting expansion or width changes")
+    func liveActivityStateSignaturePositionInvariant() {
+        let shiftedLeft = MenuBarLiveActivityClassifier.stateSignature(
+            isExpanded: false,
+            compactFrames: [CGRect(x: 1040, y: 0, width: 48, height: 24)]
+        )
+        let shiftedRight = MenuBarLiveActivityClassifier.stateSignature(
+            isExpanded: false,
+            compactFrames: [CGRect(x: 1176, y: 0, width: 48, height: 24)]
+        )
+        #expect(shiftedLeft == shiftedRight)
+
+        let expanded = MenuBarLiveActivityClassifier.stateSignature(
+            isExpanded: true,
+            compactFrames: [CGRect(x: 1176, y: 0, width: 48, height: 24)]
+        )
+        #expect(shiftedRight != expanded)
+
+        let widerPill = MenuBarLiveActivityClassifier.stateSignature(
+            isExpanded: false,
+            compactFrames: [CGRect(x: 1176, y: 0, width: 88, height: 24)]
+        )
+        #expect(shiftedRight != widerPill)
     }
 }

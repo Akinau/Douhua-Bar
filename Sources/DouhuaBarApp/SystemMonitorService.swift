@@ -407,6 +407,9 @@ final class SystemMonitorService {
         if scrollEnabled {
             if globalScrollMonitor == nil {
                 globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+                    // Ignore trackpad/Magic Mouse momentum inertia so leftover webpage scrolling
+                    // does not accidentally reveal the hidden menu bar.
+                    guard event.momentumPhase.isEmpty else { return }
                     let delta = event.scrollingDeltaY
                     guard abs(delta) > 6.0 else { return }
                     let mouseLoc = NSEvent.mouseLocation
@@ -505,19 +508,35 @@ final class SystemMonitorService {
     private func handleGlobalScroll(deltaY: CGFloat) {
         guard scrollEnabled, abs(deltaY) > 6.0 else { return }
         let mouseLoc = NSEvent.mouseLocation
-        guard isPointInRightMenuBarArea(mouseLoc) else { return }
+        guard isPointNearScrollTarget(mouseLoc) else { return }
         guard Date().timeIntervalSince(lastScrollTriggerTime) > 0.6 else { return }
 
         lastScrollTriggerTime = Date()
         onMenuBarScrollTriggered?(deltaY, mouseLoc)
     }
 
-    /// Hover trigger fires within ±42pt around Douhua Bar's own status icon (or the right status-item zone
-    /// excluding Clock/ControlCenter when the main status icon is hidden).
+    /// Hover trigger fires tightly over Douhua Bar's own status icon (±4pt tolerance),
+    /// or the right status-item zone excluding Clock/ControlCenter when the main status icon is hidden.
     private func isPointNearHoverTarget(_ point: NSPoint) -> Bool {
         guard isPointInRightMenuBarArea(point) else { return false }
         if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, anchor.minX > 40 {
-            return point.x >= anchor.minX - 42 && point.x <= anchor.maxX + 42
+            return point.x >= anchor.minX - 4 && point.x <= anchor.maxX + 4
+        }
+        if hideMainStatusIcon,
+           let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main {
+            let minX = max(screen.frame.midX, screen.frame.maxX - 420.0)
+            let maxX = screen.frame.maxX - 185.0
+            return point.x >= minX && point.x <= maxX
+        }
+        return false
+    }
+
+    /// Scroll trigger fires near Douhua Bar's own status icon (±18pt) instead of across the entire right half
+    /// of the menu bar, preventing accidental reveals while scrolling near unrelated menu bar items.
+    private func isPointNearScrollTarget(_ point: NSPoint) -> Bool {
+        guard isPointInRightMenuBarArea(point) else { return false }
+        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, anchor.minX > 40 {
+            return point.x >= anchor.minX - 18 && point.x <= anchor.maxX + 18
         }
         if hideMainStatusIcon,
            let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main {

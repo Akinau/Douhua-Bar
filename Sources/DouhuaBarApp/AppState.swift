@@ -1052,7 +1052,10 @@ final class AppState {
             && !isBootstrappingHiddenGlyphs
             && activeLaunchGlyphCaptureBundles().isEmpty
         if isIdleCollapsedTick {
-            if !currentWindowSig.isEmpty {
+            // On macOS 27+, MenuBarAgent hosts third-party status items in remote scenes (windowID == 0),
+            // so WindowServer's window list signature does not change when a new third-party icon appears.
+            let hasSceneHostedItems = items.contains { !$0.isOffscreen && $0.windowID == 0 }
+            if !currentWindowSig.isEmpty && !hasSceneHostedItems {
                 if !windowChangeDetector.hasChanged(comparedTo: currentWindowSig) {
                     return
                 }
@@ -1592,7 +1595,7 @@ final class AppState {
 
         let canCaptureSnapshotsNow = captureSnapshots
             && !isProbingSystemFocus
-            && displayMode != .allExpandedForOrganizing
+            && !isReordering
             && !catalogService.lastOverflowIsExpanded
             && !catalogService.lastLiveActivityIsExpanded
             && !catalogService.isLiveActivityTransitioning
@@ -1602,7 +1605,7 @@ final class AppState {
                 for: finalItems,
                 enabled: settings.enableScreenCaptureSnapshots && isScreenRecordingGranted && canCaptureSnapshotsNow,
                 watchConfig: settings.showForUpdates,
-                isAllExpandedForOrganizing: displayMode == .allExpandedForOrganizing,
+                isAllExpandedForOrganizing: displayMode == .allExpandedForOrganizing && isReordering,
                 allowUncachedDuringOverflow: true,
                 allowPeriodicOnscreenRefresh: isLivePreviewVisiblyOpen,
                 rescanBoundsProvider: { [weak self] in
@@ -2010,9 +2013,13 @@ final class AppState {
         }
 
         let hiddenItems = currentlyHiddenBarItems(includeAlwaysHidden: true)
+        let itemNeedsBootstrapCapture: (MenuBarItemSnapshot) -> Bool = { item in
+            self.liveSnapshotIfAvailable(for: item) == nil
+                || self.catalogService.isGlyphStale(for: item.key.canonicalID)
+        }
         if !forceRecaptureAll {
-            let hasUncachedGlyph = hiddenItems.contains { liveSnapshotIfAvailable(for: $0) == nil }
-            guard hasUncachedGlyph else { return }
+            let hasUncachedOrStaleGlyph = hiddenItems.contains(where: itemNeedsBootstrapCapture)
+            guard hasUncachedOrStaleGlyph else { return }
         }
 
         isBootstrappingHiddenGlyphs = true
@@ -2033,10 +2040,10 @@ final class AppState {
                         needsCapture = true
                     } else if allowGlobalSuspensionPass {
                         needsCapture = !attemptedCompatBootstrapBundlesThisSession.contains(item.bundleIdentifier)
-                            && liveSnapshotIfAvailable(for: item) == nil
+                            && itemNeedsBootstrapCapture(item)
                     } else {
                         needsCapture = (bootstrapAttemptCountsByBundleLower[lower] ?? 0) < 2
-                            && liveSnapshotIfAvailable(for: item) == nil
+                            && itemNeedsBootstrapCapture(item)
                     }
                     guard needsCapture, !seen.contains(item.bundleIdentifier) else { continue }
                     seen.insert(item.bundleIdentifier)
@@ -2629,8 +2636,9 @@ final class AppState {
         separatorEngine.applyMode(mode)
         scheduleAutoCollapseIfNeeded()
         Task {
-            try? await Task.sleep(for: .milliseconds(180))
-            await refreshCatalog(captureSnapshots: mode == .hiddenExpandedInline)
+            let settleMs = (mode == .collapsed) ? 180 : 320
+            try? await Task.sleep(for: .milliseconds(settleMs))
+            await refreshCatalog(captureSnapshots: mode == .hiddenExpandedInline || mode == .allExpandedForOrganizing)
         }
     }
 
@@ -4160,7 +4168,7 @@ final class AppState {
               isScreenRecordingGranted,
               !bundleID.isEmpty,
               !bundleID.hasPrefix("com.apple."),
-              !catalogService.hasCachedGlyph(forBundleID: bundleID) else {
+              !catalogService.hasFreshCachedGlyph(forBundleID: bundleID) else {
             return
         }
         let deadline = Date().addingTimeInterval(duration)
@@ -5233,6 +5241,14 @@ final class AppState {
     }
 
     private func handleShowForUpdates(changedItems: [MenuBarItemSnapshot]) {
+        DiagnosticRecorder.shared.record(
+            .hiding,
+            "Auto-reveal triggered by Show for Updates",
+            metadata: [
+                "preferFloatingBar": "\(settings.activeProfile.preferFloatingBar)",
+                "changedItems": changedItems.map { "\($0.key.canonicalID) (title=\($0.axTitle))" }.joined(separator: ", ")
+            ]
+        )
         showForUpdatesTask?.cancel()
         var nativeLease: UUID?
         var ccLease: UUID?
@@ -5324,9 +5340,11 @@ final class AppState {
               !isReordering else { return }
         if settings.activeProfile.preferFloatingBar {
             if !isFloatingBarVisible {
+                DiagnosticRecorder.shared.record(.hiding, "Auto-reveal triggered by hover", metadata: ["target": "floatingBar"])
                 toggleFloatingBar()
             }
         } else if displayMode == .collapsed {
+            DiagnosticRecorder.shared.record(.hiding, "Auto-reveal triggered by hover", metadata: ["target": "hiddenExpandedInline"])
             setDisplayMode(.hiddenExpandedInline)
         }
     }
@@ -5335,8 +5353,12 @@ final class AppState {
         guard !hasActiveTemporaryActivationSession, !isReordering else { return }
         if deltaY < -3 {
             if settings.activeProfile.preferFloatingBar {
-                if !isFloatingBarVisible { toggleFloatingBar() }
+                if !isFloatingBarVisible {
+                    DiagnosticRecorder.shared.record(.hiding, "Auto-reveal triggered by scroll", metadata: ["target": "floatingBar", "deltaY": String(format: "%.1f", deltaY)])
+                    toggleFloatingBar()
+                }
             } else if displayMode == .collapsed {
+                DiagnosticRecorder.shared.record(.hiding, "Auto-reveal triggered by scroll", metadata: ["target": "hiddenExpandedInline", "deltaY": String(format: "%.1f", deltaY)])
                 setDisplayMode(.hiddenExpandedInline)
             }
         } else if deltaY > 3 {
@@ -5546,7 +5568,6 @@ final class AppState {
                 }
             }
             automaticOverflowBundleIDs.remove(bundleID)
-            recomputeAutomaticOverflowIfNeeded(expectedIncomingWidth: 36.0)
             syncNativeHidingIfNeeded()
         } else {
             // Saved as .hidden / .alwaysHidden: if no cached menu bar glyph exists yet, allow a brief
@@ -5608,12 +5629,16 @@ final class AppState {
                 }
             }
             automaticOverflowBundleIDs.remove(bundleID)
-            recomputeAutomaticOverflowIfNeeded(expectedIncomingWidth: 36.0)
         } else if !bundleID.isEmpty {
             grantLaunchGlyphCaptureGrace(forBundleID: bundleID)
             grantedHiddenLaunchGrace = (pendingLaunchGlyphCaptureUntilByBundleLower[bundleID.lowercased()] != nil)
         }
         syncNativeHidingIfNeeded()
+
+        let launchedAppRootPrefix: String? = {
+            guard let path = app.bundleURL?.path, !path.isEmpty else { return nil }
+            return path.hasSuffix("/") ? path : "\(path)/"
+        }()
 
         launchProbeTasksByPID[pid]?.cancel()
         launchProbeTasksByPID[pid] = Task { @MainActor [weak self] in
@@ -5628,8 +5653,9 @@ final class AppState {
             let isNativeMode = (self?.effectiveHidingEngine != .classicSpacer)
 
             if isNativeMode {
-                // In macOS 27 Native Mode, let MenuBarAgent register the status item, paint its icon, and keep `<<` clear.
-                let cumulativeProbeDelaysMs: [UInt64] = [500, 900, 1400] // ~0.5s, 1.4s, 2.8s cumulative
+                // In macOS 27 Native Mode, cover both fast native apps (~0.35s) and slow Electron/Qt/helper-launcher
+                // apps (~3-8s) before MenuBarAgent finishes connecting their status item scene.
+                let cumulativeProbeDelaysMs: [UInt64] = [350, 750, 1200, 2000, 3500] // ~0.35s, 1.1s, 2.3s, 4.3s, 7.8s
                 for (idx, delayMs) in cumulativeProbeDelaysMs.enumerated() {
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard !Task.isCancelled, let self, !app.isTerminated else { return }
@@ -5638,17 +5664,28 @@ final class AppState {
                     self.catalogService.invalidateKnownEmptyPIDs()
 
                     var candidatePIDs: Set<Int32> = [pid]
-                    if !bundleID.isEmpty {
+                    let appPathsByLower = RunningAppCache.shared.appPathsByBundleLower
+                    if !bundleID.isEmpty || launchedAppRootPrefix != nil {
                         for entry in RunningAppCache.shared.entriesByPID.values {
                             guard let entryBid = entry.bundleIdentifier, !entryBid.isEmpty else { continue }
-                            if entryBid.caseInsensitiveCompare(bundleID) == .orderedSame
-                                || BundleIdentityMatcher.isDirectCompanionHelper(entryBid, bundleID) {
+                            let matchesBundle = !bundleID.isEmpty && (
+                                entryBid.caseInsensitiveCompare(bundleID) == .orderedSame
+                                || BundleIdentityMatcher.isDirectCompanionHelper(entryBid, bundleID)
+                            )
+                            let sharesAppBundle: Bool = {
+                                guard let rootPrefix = launchedAppRootPrefix,
+                                      let entryPath = appPathsByLower[entryBid.lowercased()] else { return false }
+                                return entryPath.hasPrefix(rootPrefix)
+                            }()
+                            if matchesBundle || sharesAppBundle {
                                 candidatePIDs.insert(entry.pid)
                             }
                         }
                     }
                     let exposesStatusItem = candidatePIDs.contains { self.catalogService.hasMenuBarStatusItem(pid: $0) }
+                    let isFinalProbe = (idx == cumulativeProbeDelaysMs.count - 1)
                     if !exposesStatusItem
+                        && !isFinalProbe
                         && !grantedHiddenLaunchGrace
                         && self.savedSectionPreference(forBundleID: bundleID) == nil
                         && !self.isAnySnapshotUIOpen
@@ -5656,8 +5693,10 @@ final class AppState {
                         continue
                     }
 
-                    let needsGlyphCapture = self.isAnySnapshotUIOpen
+                    let needsGlyphCapture = exposesStatusItem && (
+                        self.isAnySnapshotUIOpen
                         || (!bundleID.isEmpty && !self.catalogService.hasCachedGlyph(forBundleID: bundleID))
+                    )
                     self.syncNativeHidingIfNeeded()
                     await self.refreshCatalog(captureSnapshots: needsGlyphCapture)
 
@@ -5838,11 +5877,10 @@ final class AppState {
             var fullCatalogElapsedMs = 0
             while !Task.isCancelled {
                 let previewVisible = isLivePreviewVisiblyOpen
-                let uiOpen = previewVisible || isCommandBarVisible
                 let needsFocusBannerWatch = nativeHidingService.isAssertionActive
                 let sleepStepMs = needsFocusBannerWatch
                     ? 5000
-                    : (previewVisible ? 5000 : (settings.showForUpdates.isEnabled ? 15000 : 45000))
+                    : (previewVisible ? 5000 : 15000)
 
                 try? await Task.sleep(for: .milliseconds(sleepStepMs))
                 guard !Task.isCancelled else { break }
@@ -5871,28 +5909,9 @@ final class AppState {
                     sawFocusBannerPreviously = false
                 }
 
-                if !uiOpen
-                    && displayMode == .collapsed
-                    && settings.showForUpdates.isEnabled
-                    && fullCatalogElapsedMs < 45000
-                    && !isReordering
-                    && !isTemporarilyActivatingItem {
-                    if elapsedMs >= 15000 {
-                        elapsedMs = 0
-                        let changed = catalogService.checkWatchedHiddenItemsForAXUpdates(
-                            items: items,
-                            watchConfig: settings.showForUpdates
-                        )
-                        if !changed.isEmpty {
-                            handleShowForUpdates(changedItems: changed)
-                        }
-                    }
-                    continue
-                }
-
                 let targetFullIntervalMs = previewVisible
                     ? 5000
-                    : (needsFocusBannerWatch ? 30000 : 45000)
+                    : 15000
                 guard (previewVisible ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs else { continue }
                 elapsedMs = 0
                 fullCatalogElapsedMs = 0

@@ -324,7 +324,7 @@ public struct ShowForUpdatesConfig: Codable, Equatable, Hashable, Sendable {
     public var watchedCanonicalIDs: Set<String>
 
     public init(
-        isEnabled: Bool = true,
+        isEnabled: Bool = false,
         revealSeconds: Double = 6.0,
         watchedCanonicalIDs: Set<String> = []
     ) {
@@ -1051,7 +1051,7 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.showForUpdates = try c.decodeIfPresent(ShowForUpdatesConfig.self, forKey: .showForUpdates) ?? ShowForUpdatesConfig()
         self.enableOverflowProtection = try c.decodeIfPresent(Bool.self, forKey: .enableOverflowProtection) ?? true
         self.enableScreenCaptureSnapshots = try c.decodeIfPresent(Bool.self, forKey: .enableScreenCaptureSnapshots) ?? true
-        self.enableHoverTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableHoverTrigger) ?? true
+        self.enableHoverTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableHoverTrigger) ?? false
         self.hoverTriggerDelayMs = try c.decodeIfPresent(Int.self, forKey: .hoverTriggerDelayMs) ?? 250
         self.enableScrollTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableScrollTrigger) ?? true
         self.startCollapsedOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .startCollapsedOnLaunch) ?? true
@@ -1762,6 +1762,17 @@ public enum MenuBarLiveActivityClassifier {
     public static let defaultMenuBarMaxHeight: Double = 46.0
     public static let defaultCompactPillMaxWidth: Double = 110.0
 
+    /// Position-invariant signature for Live Activity state transitions.
+    /// Excludes horizontal `minX` so shifting compact pills when menu bar icons expand/collapse
+    /// does not falsely trigger a transition lockout.
+    public static func stateSignature(isExpanded: Bool, compactFrames: [CGRect]) -> String {
+        let widthBuckets = compactFrames
+            .map { "\(Int(($0.width / 8.0).rounded()))" }
+            .sorted()
+            .joined(separator: ",")
+        return "\(isExpanded)|\(widthBuckets)"
+    }
+
     public static func isLiveActivityMetadata(subrole: String, identifier: String) -> Bool {
         if subrole.caseInsensitiveCompare("AXLiveActivity") == .orderedSame {
             return true
@@ -2070,9 +2081,9 @@ public enum NativeOverflowPlanner {
         }()
 
         let incoming = max(0.0, expectedIncomingItemWidth)
-        let enterMinRemaining = 36.0 + incoming
-        let targetRemaining = 76.0 + incoming
-        let restoreMinHeadroom = 104.0
+        let enterMinRemaining = 12.0 + incoming
+        let targetRemaining = 28.0 + incoming
+        let restoreMinHeadroom = 24.0
 
         if var remaining = remainingSpace {
             let isCrowded = sawSystemOverflowIndicator || (remaining < enterMinRemaining)
