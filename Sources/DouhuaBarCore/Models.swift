@@ -1130,7 +1130,7 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
     }
 
     public var activeProfile: BarProfile {
-        profiles.first(where: { $0.id == activeProfileId }) ?? profiles[0]
+        profiles.first(where: { $0.id == activeProfileId }) ?? profiles.first ?? BarProfile.defaultProfiles()[0]
     }
 }
 

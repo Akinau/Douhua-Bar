@@ -21,9 +21,11 @@ final class ToppingsService {
     private var dismissedAutoIDs: Set<String> = []
     private var activeLongBuildTasks: [Int32: (label: String, startedAt: Date)] = [:]
     private var hasCompletedInitialPortBaseline = false
+    private var isAIAgentHubEnabled = false
     private var isScanningPorts = false
     private var lastPortRefreshDate: Date = .distantPast
     private var devPortMonitorTimer: Timer?
+    private var devPortScanTask: Task<Void, Never>?
 
     var hasDismissibleNotifications: Bool {
         !pushedAgentEntries.isEmpty
@@ -106,6 +108,7 @@ final class ToppingsService {
         }
 
         if enabled.contains(.aiAgentHub) {
+            isAIAgentHubEnabled = true
             startSocketServerIfNeeded()
             startDevPortMonitorIfNeeded()
             refreshDevPorts(force: false)
@@ -209,7 +212,7 @@ final class ToppingsService {
     /// Scans genuine localhost dev servers, running AI CLI agents, and long-running builds off the main thread,
     /// firing real live notifications whenever a dev server opens, an AI CLI session starts/finishes, or a build finishes.
     func refreshDevPorts(force: Bool = true) {
-        guard !isScanningPorts else { return }
+        guard isAIAgentHubEnabled, !isScanningPorts else { return }
         if !force && Date().timeIntervalSince(lastPortRefreshDate) < 5.0 {
             return
         }
@@ -217,13 +220,17 @@ final class ToppingsService {
         lastPortRefreshDate = Date()
 
         let workspaceAgents = Self.detectWorkspaceAIAgents()
-        Task.detached(priority: .utility) {
+        devPortScanTask?.cancel()
+        devPortScanTask = Task.detached(priority: .utility) { [weak self] in
             let ports = Self.scanListeningPortsSync()
             let processScan = Self.scanDarwinProcessesForAgentsAndBuilds()
             let cliAgents = processScan.cliAgents
             let buildProcs = processScan.buildTasks
             await MainActor.run {
+                guard let self else { return }
                 self.isScanningPorts = false
+                self.devPortScanTask = nil
+                guard !Task.isCancelled, self.isAIAgentHubEnabled else { return }
                 let now = Date()
 
                 let currentPortsByNum = Dictionary(uniqueKeysWithValues: ports.map { ($0.port, $0) })
@@ -567,6 +574,7 @@ final class ToppingsService {
             Darwin.close(fd)
             return
         }
+        _ = Darwin.chmod(sockPath, 0o600)
         _ = Darwin.fcntl(fd, F_SETFL, O_NONBLOCK)
         socketFD = fd
 
@@ -575,9 +583,13 @@ final class ToppingsService {
         src.setEventHandler { [weak self] in
             if let entry = Self.acceptSocketConnectionOffMain(listenFD: listenFD) {
                 Task { @MainActor [weak self] in
-                    self?.upsertAgentStatus(entry)
+                    guard let self, self.isAIAgentHubEnabled else { return }
+                    self.upsertAgentStatus(entry)
                 }
             }
+        }
+        src.setCancelHandler {
+            Darwin.close(listenFD)
         }
         src.resume()
         socketReadSource = src
@@ -622,11 +634,17 @@ final class ToppingsService {
     }
 
     private func stopAIAgentHub() {
+        isAIAgentHubEnabled = false
+        devPortScanTask?.cancel()
+        devPortScanTask = nil
+        isScanningPorts = false
         devPortMonitorTimer?.invalidate()
         devPortMonitorTimer = nil
-        socketReadSource?.cancel()
-        socketReadSource = nil
-        if socketFD >= 0 {
+        if let src = socketReadSource {
+            socketReadSource = nil
+            socketFD = -1
+            src.cancel()
+        } else if socketFD >= 0 {
             Darwin.close(socketFD)
             socketFD = -1
         }

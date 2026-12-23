@@ -1964,7 +1964,11 @@ private struct AutomationTabView: View {
 
                         Button(l10n.addBtn) {
                             let name = newTriggerName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let targetID = newTargetProfileID ?? appState.settings.profiles[0].id
+                            let trimmedBundleID = newAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if newConditionChoice == .frontmostApp && trimmedBundleID.isEmpty {
+                                return
+                            }
+                            let targetID = newTargetProfileID ?? appState.settings.profiles.first?.id ?? appState.settings.activeProfileId
                             let cond: TriggerCondition = switch newConditionChoice {
                             case .batteryPower: .batteryPower
                             case .acPower: .acPower
@@ -1974,7 +1978,7 @@ private struct AutomationTabView: View {
                             case .externalDisplay: .externalDisplayConnected
                             case .microphoneActive: .microphoneActive
                             case .screenSharingActive: .screenSharingActive
-                            case .frontmostApp: .frontmostApp(bundleIdentifier: newAppBundleID, appName: newAppDisplayName)
+                            case .frontmostApp: .frontmostApp(bundleIdentifier: trimmedBundleID, appName: newAppDisplayName)
                             }
                             let action: TriggerAction = switch newActionChoice {
                             case .switchProfile: .switchProfile(profileId: targetID)
@@ -1993,6 +1997,7 @@ private struct AutomationTabView: View {
                             appState.saveSettings()
                             newTriggerName = ""
                         }
+                        .disabled(newConditionChoice == .frontmostApp && newAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 .padding(16)
@@ -2245,6 +2250,7 @@ private struct ShortcutRecorderRow: View {
     @Binding var combo: ShortcutKeyCombo
     @State private var isRecording: Bool = false
     @State private var localMonitor: Any?
+    @State private var lastMouseStoppedAt: Date = .distantPast
 
     var body: some View {
         HStack(spacing: 8) {
@@ -2259,7 +2265,11 @@ private struct ShortcutRecorderRow: View {
             }
             Spacer()
             Button {
-                isRecording ? stopRecording() : startRecording()
+                if isRecording {
+                    stopRecording()
+                } else if Date().timeIntervalSince(lastMouseStoppedAt) >= 0.15 {
+                    startRecording()
+                }
             } label: {
                 Text(isRecording ? pressHint : (combo.isDisabled ? disabledLabel : combo.displayString))
                     .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
@@ -2283,12 +2293,20 @@ private struct ShortcutRecorderRow: View {
             .help(clearTooltip)
         }
         .onDisappear { stopRecording() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if isRecording { stopRecording() }
+        }
     }
 
     private func startRecording() {
         stopRecording()
         isRecording = true
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+            if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                lastMouseStoppedAt = Date()
+                stopRecording()
+                return event
+            }
             if event.keyCode == 53 {
                 stopRecording()
                 return nil
@@ -3118,7 +3136,7 @@ private struct AboutLicensesTabView: View {
 
     var body: some View {
         let l10n = appState.l10n
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.1"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.2"
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {

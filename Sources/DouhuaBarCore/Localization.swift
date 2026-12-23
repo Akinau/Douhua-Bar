@@ -706,6 +706,12 @@ public struct L10n: Sendable, Equatable {
     public var urlActionReset: String { pick("重置菜单栏", "メニューバーのリセット", "Reset menu bar") }
     public var urlActionClearLogs: String { pick("清除诊断日志", "診断ログの消去", "Clear diagnostic logs") }
     public var urlActionQuit: String { pick("退出应用", "アプリの終了", "Quit app") }
+    public func urlActionActivate(_ target: String) -> String {
+        pick("点击状态栏项“\(target)”", "メニューバー項目「\(target)」をクリック", "Click menu bar item “\(target)”")
+    }
+    public var urlActionDumpCatalog: String {
+        pick("导出状态栏项目快照", "メニューバー一覧スナップショットの書き出し", "Export menu bar catalog snapshot")
+    }
     public var hotkeyRegisterFailed: String {
         pick("部分全局快捷键注册失败", "一部のショートカットを登録できませんでした", "Some shortcuts could not be registered")
     }

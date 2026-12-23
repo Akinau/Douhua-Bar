@@ -568,7 +568,7 @@ final class ControlCenterVisibilityService {
                         options: 0
                     ) {
                         do {
-                            try serialized.write(to: url, options: [])
+                            try serialized.write(to: url, options: [.atomic])
                         } catch {
                             invalidateSessionURLOnIOError()
                             lastErrorDescription = "Cannot write \(url.lastPathComponent) — please re-authorize \(allowedFileName)"

@@ -5121,7 +5121,7 @@ final class AppState {
                 }
                 return nil
             }()
-            if let match {
+            if let match, confirmURLAction(l10n.urlActionActivate(match.displayName)) {
                 activateItem(match, clickKind: clickKind)
             }
         case "command":
@@ -5148,6 +5148,7 @@ final class AppState {
                 resetMenuBarVisibility()
             }
         case "dumpcatalog":
+            guard confirmURLAction(l10n.urlActionDumpCatalog) else { return }
             struct DumpRow: Codable {
                 let canonicalID: String
                 let displayName: String
