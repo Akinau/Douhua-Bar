@@ -1642,7 +1642,7 @@ final class AppState {
             if canCaptureSnapshotsNow {
                 self.lastScanDate = Date()
             }
-            if !changed.isEmpty && settings.showForUpdates.isEnabled && displayMode == .collapsed {
+            if !changed.isEmpty && settings.showForUpdates.isEnabled && displayMode == .collapsed && !isBootstrappingHiddenGlyphs {
                 handleShowForUpdates(changedItems: changed)
             }
         }
@@ -1748,10 +1748,6 @@ final class AppState {
                 guard let self else { return }
                 await self.refreshCatalog(captureSnapshots: true)
                 guard !Task.isCancelled else { return }
-                self.catalogService.markGlyphsStale(
-                    for: self.currentlyHiddenBarItems(includeAlwaysHidden: true).map(\.key.canonicalID),
-                    olderThan: 20
-                )
                 await self.bootstrapMissingHiddenGlyphsIfNeeded(forceRecaptureAll: false, allowGlobalSuspensionPass: false)
                 self.hasRefreshedHiddenGlyphsThisSession = true
             }
@@ -2087,11 +2083,12 @@ final class AppState {
             if allowGlobalSuspensionPass {
                 let targetSet = Set(targetHiddenBundles)
                 attemptedCompatBootstrapBundlesThisSession.formUnion(targetSet)
-                let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: 2.4)
+                let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: 3.6)
                 let ccSuspensionLease = controlCenterVisibilityService.beginGlobalSuspension(
                     reason: "glyphBootstrapControlCenter",
                     triggerImmediateReconcile: false
                 )
+                let revealInitiatedAt = Date()
                 syncNativeHidingIfNeeded()
 
                 let scanned = await waitForSettledScan(
@@ -2100,6 +2097,11 @@ final class AppState {
                     requiredStableFrames: 3,
                     initialDelayMs: 200
                 )
+                let elapsedSinceReveal = Date().timeIntervalSince(revealInitiatedAt)
+                if !Task.isCancelled && elapsedSinceReveal < 0.85 {
+                    let remainingMs = Int(((0.85 - elapsedSinceReveal) * 1000.0).rounded(.up))
+                    try? await Task.sleep(for: .milliseconds(max(1, remainingMs)))
+                }
                 var capturedAny = false
                 if !Task.isCancelled {
                     let targetMaterialized = scanned.filter { item in
@@ -2138,7 +2140,7 @@ final class AppState {
                         _ = await catalogService.refreshSnapshotsIfAuthorized(
                             for: captureCandidates,
                             enabled: true,
-                            watchConfig: settings.showForUpdates,
+                            watchConfig: ShowForUpdatesConfig(isEnabled: false, revealSeconds: 0, watchedCanonicalIDs: []),
                             isAllExpandedForOrganizing: false,
                             allowUncachedDuringOverflow: true,
                             forceRecapture: forceRecaptureAll,
@@ -2156,7 +2158,7 @@ final class AppState {
                 grantConcealmentTransitionGrace(forBundles: targetSet, duration: 1.6)
                 controlCenterVisibilityService.endGlobalSuspension(ccSuspensionLease, triggerImmediateReconcile: false)
                 syncNativeHidingIfNeeded()
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(850))
                 nativeHidingService.endVisibilityCover(coverToken)
                 if capturedAny {
                     self.lastScanDate = Date()
@@ -2173,7 +2175,7 @@ final class AppState {
             // when headroom right of the notch is tight so newly revealed apps never clip behind `<<`.
             let batchSize = 3
             let totalChunks = (targetHiddenBundles.count + batchSize - 1) / batchSize
-            let coverDuration = min(6.5, Double(totalChunks) * 1.9 + 0.9)
+            let coverDuration = min(10.0, Double(totalChunks) * 2.8 + 1.2)
             let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: coverDuration)
             defer {
                 if !activationTempConcealBundleIDs.isEmpty {
@@ -2237,6 +2239,7 @@ final class AppState {
                     )
                     revealLeases.append(lease)
                 }
+                let revealInitiatedAt = Date()
                 syncNativeHidingIfNeeded()
 
                 let scanned = await waitForSettledScan(
@@ -2245,6 +2248,11 @@ final class AppState {
                     requiredStableFrames: 2,
                     initialDelayMs: 200
                 )
+                let elapsedSinceReveal = Date().timeIntervalSince(revealInitiatedAt)
+                if !Task.isCancelled && elapsedSinceReveal < 0.85 {
+                    let remainingMs = Int(((0.85 - elapsedSinceReveal) * 1000.0).rounded(.up))
+                    try? await Task.sleep(for: .milliseconds(max(1, remainingMs)))
+                }
                 if !Task.isCancelled {
                     let targetMaterialized = scanned.filter { item in
                         expandedRevealBundles.contains(item.bundleIdentifier)
@@ -2281,7 +2289,7 @@ final class AppState {
                         _ = await catalogService.refreshSnapshotsIfAuthorized(
                             for: captureCandidates,
                             enabled: true,
-                            watchConfig: settings.showForUpdates,
+                            watchConfig: ShowForUpdatesConfig(isEnabled: false, revealSeconds: 0, watchedCanonicalIDs: []),
                             isAllExpandedForOrganizing: false,
                             allowUncachedDuringOverflow: true,
                             forceRecapture: forceRecaptureAll,
@@ -2311,7 +2319,7 @@ final class AppState {
                     controlCenterVisibilityService.endTemporaryReveal(lease, triggerImmediateReconcile: false)
                 }
                 syncNativeHidingIfNeeded()
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(850))
             }
 
             if capturedAny {
@@ -4425,6 +4433,7 @@ final class AppState {
                 if controlCenterVisibilityService.isActive
                     || !controlCenterVisibilityService.activeConcealedBundleIDs.isEmpty
                     || !allKnown.isEmpty {
+                    let prevConcealed = controlCenterVisibilityService.activeConcealedBundleIDs
                     controlCenterVisibilityService.reconcile(
                         desiredHiddenBundles: [],
                         protectedBundles: NativeHidingPlanner.protectedBundleIDs,
@@ -4433,6 +4442,9 @@ final class AppState {
                         alwaysShownBundles: allKnown,
                         menuBarPrefs: systemMenuBarPrefs
                     )
+                    if controlCenterVisibilityService.activeConcealedBundleIDs != prevConcealed {
+                        catalogService.invalidateCaptureGeneration()
+                    }
                 }
             }
             separatorEngine.isNativeHidingActive = false
@@ -4538,6 +4550,7 @@ final class AppState {
                 }
                 protected.formUnion(items.filter(\.isSystemItem).map(\.bundleIdentifier))
 
+                let prevConcealed = controlCenterVisibilityService.activeConcealedBundleIDs
                 controlCenterVisibilityService.reconcile(
                     desiredHiddenBundles: plan.concealedBundleIDs,
                     protectedBundles: protected,
@@ -4547,6 +4560,9 @@ final class AppState {
                     extraTemporaryRevealBundles: concealShown ? [] : activeLaunchGlyphCaptureBundles(),
                     menuBarPrefs: systemMenuBarPrefs
                 )
+                if controlCenterVisibilityService.activeConcealedBundleIDs != prevConcealed {
+                    catalogService.invalidateCaptureGeneration()
+                }
 
                 // In Control Center Native Mode, stay healthy as long as plist access works;
                 // per-app unmatched bundles are handled cleanly by `isUsingClassicFallback(forBundleID:)`.
@@ -5337,6 +5353,7 @@ final class AppState {
     }
 
     private func handleShowForUpdates(changedItems: [MenuBarItemSnapshot]) {
+        guard !isBootstrappingHiddenGlyphs else { return }
         DiagnosticRecorder.shared.record(
             .hiding,
             "Auto-reveal triggered by Show for Updates",

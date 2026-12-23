@@ -1279,14 +1279,16 @@ final class MenuBarCatalogService {
             watchConfig.watches(canonicalID: item.key.canonicalID) &&
             item.key.axIdentifier != "ControlCenter.Clock" {
             let sig = "\(item.axTitle)|\(item.axDescription)"
-            if let oldSig = previousSignatures[item.key.canonicalID], oldSig != sig {
-                let lastTrigger = lastUpdateTriggerAt[item.key.canonicalID] ?? .distantPast
-                if now.timeIntervalSince(lastTrigger) > 30.0 {
-                    lastUpdateTriggerAt[item.key.canonicalID] = now
-                    changedItems.append(item)
+            if sig != "|" {
+                if let oldSig = previousSignatures[item.key.canonicalID], oldSig != "|", oldSig != sig {
+                    let lastTrigger = lastUpdateTriggerAt[item.key.canonicalID] ?? .distantPast
+                    if now.timeIntervalSince(lastTrigger) > 30.0 {
+                        lastUpdateTriggerAt[item.key.canonicalID] = now
+                        changedItems.append(item)
+                    }
                 }
+                previousSignatures[item.key.canonicalID] = sig
             }
-            previousSignatures[item.key.canonicalID] = sig
         }
 
         guard enabled, hasScreenRecordingPermission(), !isCapturingSnapshots else { return changedItems }
@@ -3044,14 +3046,16 @@ final class MenuBarCatalogService {
             }()
             guard let child = matchedChild else { continue }
             let sig = "\(child.title)|\(child.description)"
-            if let oldSig = previousSignatures[item.key.canonicalID], oldSig != sig {
-                let lastTrigger = lastUpdateTriggerAt[item.key.canonicalID] ?? .distantPast
-                if now.timeIntervalSince(lastTrigger) > 30.0 {
-                    lastUpdateTriggerAt[item.key.canonicalID] = now
-                    changedItems.append(item)
+            if sig != "|" {
+                if let oldSig = previousSignatures[item.key.canonicalID], oldSig != "|", oldSig != sig {
+                    let lastTrigger = lastUpdateTriggerAt[item.key.canonicalID] ?? .distantPast
+                    if now.timeIntervalSince(lastTrigger) > 30.0 {
+                        lastUpdateTriggerAt[item.key.canonicalID] = now
+                        changedItems.append(item)
+                    }
                 }
+                previousSignatures[item.key.canonicalID] = sig
             }
-            previousSignatures[item.key.canonicalID] = sig
         }
         return changedItems
     }
