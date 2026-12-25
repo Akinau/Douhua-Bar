@@ -19,9 +19,7 @@ final class ProcessHygieneService {
             guard pid > 0 else { continue }
 
             // Skip essential macOS system processes from bloatware listing.
-            if item.bundleIdentifier == "com.apple.controlcenter" ||
-               item.bundleIdentifier == "com.apple.systemuiserver" ||
-               item.bundleIdentifier == "com.apple.Spotlight" {
+            if item.isSystemItem || item.bundleIdentifier.lowercased().hasPrefix("com.apple.") {
                 continue
             }
 

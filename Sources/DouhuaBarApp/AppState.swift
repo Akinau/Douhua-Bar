@@ -138,9 +138,14 @@ final class AppState {
     private var autoCollapseTask: Task<Void, Never>?
     private var inlineOutsideClickMonitor: Any?
     private var showForUpdatesTask: Task<Void, Never>?
+    private var postTransitionSnapshotTask: Task<Void, Never>?
+    private var saveDebounceTask: Task<Void, Never>?
     private var backgroundScanTask: Task<Void, Never>?
     private var windowChangeDebounceTask: Task<Void, Never>?
-    private var launchProbeTasksByPID: [Int32: Task<Void, Never>] = [:]
+    private var launchProbeTasksByPID: [Int32: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var pendingShowForUpdatesItems: [MenuBarItemSnapshot] = []
+    var isFloatingBarOpenedByShowForUpdates: Bool = false
+    var includeRawMenuTitlesInDiagnostics: Bool = false
     private var signalSources: [DispatchSourceSignal] = []
     private var lastKnownItemsByCanonicalKey: [String: MenuBarItemSnapshot] = [:]
     private var lastEvaluatedContext: SystemContextSnapshot?
@@ -237,6 +242,10 @@ final class AppState {
         self.store = store
         let loaded = store.loadWithRecovery()
         self.settings = loaded.settings
+        self.catalogService.currentL10n = L10n(language: self.settings.language)
+        self.catalogService.onDiskCacheHydrated = { [weak self] in
+            self?.lastScanDate = Date()
+        }
         DiagnosticRecorder.shared.setEnabled(self.settings.diagnosticCaptureEnabled)
         self.diagnosticCaptureStatus = DiagnosticRecorder.shared.currentStatus()
         self.isLaunchAtLoginEnabled = launchAtLogin.isEnabled
@@ -698,6 +707,12 @@ final class AppState {
         showForUpdatesTask?.cancel()
         backgroundScanTask?.cancel()
         windowChangeDebounceTask?.cancel()
+        postTransitionSnapshotTask?.cancel()
+        if saveDebounceTask != nil {
+            saveDebounceTask?.cancel()
+            saveDebounceTask = nil
+            _ = saveSettings()
+        }
         activeActivationTask?.cancel()
         activeActivationRestoreTask?.cancel()
         hiddenGlyphBootstrapTask?.cancel()
@@ -707,7 +722,7 @@ final class AppState {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
         dndStateObservers.removeAll()
-        for t in launchProbeTasksByPID.values { t.cancel() }
+        for entry in launchProbeTasksByPID.values { entry.task.cancel() }
         launchProbeTasksByPID.removeAll()
         isHidingApplicationMenus = false
         for src in signalSources { src.cancel() }
@@ -724,7 +739,7 @@ final class AppState {
         nativeHidingService.deactivateAll()
         controlCenterVisibilityService.restoreAllAndDeactivate(
             menuBarPrefs: systemMenuBarPrefs,
-            additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs(),
+            additionalForceAllowBundles: [],
             triggerSyncNudgeForTeardown: true
         )
         DiagnosticRecorder.shared.flushSync()
@@ -1090,7 +1105,7 @@ final class AppState {
                 let fallbackSig = computeFallbackIdleScanSignature()
                 if !fallbackIdleScanInvalidated
                     && lastFallbackIdleScanSignature == fallbackSig
-                    && Date().timeIntervalSince(lastFallbackIdleScanAt) < 15.0 {
+                    && Date().timeIntervalSince(lastFallbackIdleScanAt) < 58.0 {
                     return
                 }
             }
@@ -1099,7 +1114,7 @@ final class AppState {
         lastFallbackIdleScanSignature = computeFallbackIdleScanSignature()
         lastFallbackIdleScanAt = Date()
         fallbackIdleScanInvalidated = false
-        if captureSnapshots {
+        if captureSnapshots && !isBootstrappingHiddenGlyphs {
             catalogService.invalidateCaptureGeneration()
         }
 
@@ -1115,7 +1130,7 @@ final class AppState {
         let boundaries = separatorEngine.currentBoundaries()
         let ownIDs = separatorEngine.ownStatusWindowNumbers()
         let preferredPositions = systemMenuBarPrefs.readPreferredMenuBarPositions()
-        let scanned = catalogService.scanMenuBarItems(
+        let scanned = await catalogService.scanMenuBarItems(
             boundaries: boundaries,
             ownWindowNumbers: ownIDs,
             profile: settings.activeProfile,
@@ -1569,7 +1584,10 @@ final class AppState {
             if lhs.isOffscreen != rhs.isOffscreen {
                 return lhs.isOffscreen
             }
-            return lhs.bounds.x > rhs.bounds.x
+            if abs(lhs.bounds.x - rhs.bounds.x) > 0.5 {
+                return lhs.bounds.x > rhs.bounds.x
+            }
+            return lhs.key.canonicalID < rhs.key.canonicalID
         }
         let itemsChanged = (self.items != finalItems)
         if itemsChanged {
@@ -1635,6 +1653,7 @@ final class AppState {
                 isAllExpandedForOrganizing: displayMode == .allExpandedForOrganizing && isReordering,
                 allowUncachedDuringOverflow: true,
                 allowPeriodicOnscreenRefresh: isLivePreviewVisiblyOpen,
+                ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                 rescanBoundsProvider: { [weak self] in
                     self?.catalogService.liveOnscreenBounds(for: finalItems) ?? [:]
                 }
@@ -1642,8 +1661,14 @@ final class AppState {
             if canCaptureSnapshotsNow {
                 self.lastScanDate = Date()
             }
-            if !changed.isEmpty && settings.showForUpdates.isEnabled && displayMode == .collapsed && !isBootstrappingHiddenGlyphs {
-                handleShowForUpdates(changedItems: changed)
+            if !changed.isEmpty && settings.showForUpdates.isEnabled && displayMode == .collapsed {
+                if isBootstrappingHiddenGlyphs {
+                    for item in changed where !pendingShowForUpdatesItems.contains(where: { $0.key.canonicalID == item.key.canonicalID }) {
+                        pendingShowForUpdatesItems.append(item)
+                    }
+                } else {
+                    handleShowForUpdates(changedItems: changed)
+                }
             }
         }
     }
@@ -1725,6 +1750,7 @@ final class AppState {
     }
 
     func toggleFloatingBar() {
+        isFloatingBarOpenedByShowForUpdates = false
         if isFloatingBarVisible {
             onRequestHideFloatingBar?()
             isFloatingBarVisible = false
@@ -1756,10 +1782,12 @@ final class AppState {
 
     /// Recaptures crisp real status bar glyphs for BOTH visible and hidden items (called by "Recapture Previews").
     func recaptureAllMenuBarGlyphs() async {
+        catalogService.markGlyphsStale(for: items.map(\.key.canonicalID), olderThan: 0)
         await bootstrapMissingHiddenGlyphsIfNeeded(forceRecaptureAll: true)
         if catalogService.lastScanSawOverflowIndicator && !catalogService.lastOverflowIsExpanded {
             await probeOverflowedMenuBarItemsIfNeeded(force: true)
         }
+        self.lastScanDate = Date()
     }
 
     private func currentlyVisibleThirdPartyBundlesForPeek(excludingBundleID: String? = nil) -> Set<String> {
@@ -1825,7 +1853,7 @@ final class AppState {
                     }
 
                     try? await Task.sleep(for: .milliseconds(260))
-                    let peekScanned = catalogService.scanMenuBarItems(
+                    let peekScanned = await catalogService.scanMenuBarItems(
                         boundaries: separatorEngine.currentBoundaries(),
                         ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
                         profile: settings.activeProfile,
@@ -1860,6 +1888,7 @@ final class AppState {
                             for: newlyMaterialized,
                             enabled: settings.enableScreenCaptureSnapshots && isScreenRecordingGranted,
                             watchConfig: settings.showForUpdates,
+                            ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                             rescanBoundsProvider: { [weak self] in
                                 self?.catalogService.liveOnscreenBounds(for: newlyMaterialized) ?? [:]
                             }
@@ -1897,7 +1926,10 @@ final class AppState {
                         if lhs.isOffscreen != rhs.isOffscreen {
                             return lhs.isOffscreen
                         }
-                        return lhs.bounds.x > rhs.bounds.x
+                        if abs(lhs.bounds.x - rhs.bounds.x) > 0.5 {
+                            return lhs.bounds.x > rhs.bounds.x
+                        }
+                        return lhs.key.canonicalID < rhs.key.canonicalID
                     }
                     self.lastScanDate = Date()
                     return
@@ -1956,16 +1988,33 @@ final class AppState {
         var stableCount = 0
         var latestScanned: [MenuBarItemSnapshot] = []
         let axTrusted = AXIsProcessTrusted()
+        let targetedPIDs: Set<Int32>? = {
+            guard !targetBundleIDs.isEmpty else { return nil }
+            var pids = Set<Int32>()
+            for entry in RunningAppCache.shared.entriesByPID.values {
+                guard let bid = entry.bundleIdentifier, !bid.isEmpty else { continue }
+                let lower = bid.lowercased()
+                if lower == "com.apple.controlcenter"
+                    || lower == "com.apple.menubaragent"
+                    || targetBundleIDs.contains(where: {
+                        $0.caseInsensitiveCompare(bid) == .orderedSame || BundleIdentityMatcher.areRelated($0, bid)
+                    }) {
+                    pids.insert(entry.pid)
+                }
+            }
+            return pids.isEmpty ? nil : pids
+        }()
 
         for step in 0..<maxSteps {
             if Task.isCancelled { break }
-            let scanned = catalogService.scanMenuBarItems(
+            let scanned = await catalogService.scanMenuBarItems(
                 boundaries: separatorEngine.currentBoundaries(),
                 ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
                 profile: settings.activeProfile,
                 preferredMenuBarPositions: systemMenuBarPrefs.readPreferredMenuBarPositions(),
                 ignoreDividerGeometryForSavedRules: true,
-                defaultSectionForUnsaved: settings.newItemsDefaultSection
+                defaultSectionForUnsaved: settings.newItemsDefaultSection,
+                onlyPIDs: targetedPIDs
             )
             latestScanned = scanned
 
@@ -2050,7 +2099,18 @@ final class AppState {
         }
 
         isBootstrappingHiddenGlyphs = true
-        defer { isBootstrappingHiddenGlyphs = false }
+        defer {
+            isBootstrappingHiddenGlyphs = false
+            if !pendingShowForUpdatesItems.isEmpty {
+                let queued = pendingShowForUpdatesItems
+                pendingShowForUpdatesItems.removeAll()
+                if displayMode == .collapsed && settings.showForUpdates.isEnabled {
+                    Task { @MainActor [weak self] in
+                        self?.handleShowForUpdates(changedItems: queued)
+                    }
+                }
+            }
+        }
 
         let engine = effectiveHidingEngine
         if engine == .controlCenterNative {
@@ -2144,6 +2204,7 @@ final class AppState {
                             isAllExpandedForOrganizing: false,
                             allowUncachedDuringOverflow: true,
                             forceRecapture: forceRecaptureAll,
+                            ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                             rescanBoundsProvider: { [weak self] in
                                 self?.catalogService.liveOnscreenBounds(for: captureCandidates) ?? [:]
                             }
@@ -2175,7 +2236,7 @@ final class AppState {
             // when headroom right of the notch is tight so newly revealed apps never clip behind `<<`.
             let batchSize = 3
             let totalChunks = (targetHiddenBundles.count + batchSize - 1) / batchSize
-            let coverDuration = min(10.0, Double(totalChunks) * 2.8 + 1.2)
+            let coverDuration = min(45.0, max(4.0, Double(totalChunks) * 3.0 + 1.5))
             let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: coverDuration)
             defer {
                 if !activationTempConcealBundleIDs.isEmpty {
@@ -2293,6 +2354,7 @@ final class AppState {
                             isAllExpandedForOrganizing: false,
                             allowUncachedDuringOverflow: true,
                             forceRecapture: forceRecaptureAll,
+                            ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                             rescanBoundsProvider: { [weak self] in
                                 self?.catalogService.liveOnscreenBounds(for: captureCandidates) ?? [:]
                             }
@@ -2306,7 +2368,7 @@ final class AppState {
 
                 for bid in chunk {
                     let lower = bid.lowercased()
-                    if catalogService.hasCachedGlyph(forBundleID: bid) {
+                    if catalogService.hasFreshCachedGlyph(forBundleID: bid) {
                         bootstrapAttemptCountsByBundleLower.removeValue(forKey: lower)
                     } else {
                         bootstrapAttemptCountsByBundleLower[lower, default: 0] += 1
@@ -2443,6 +2505,7 @@ final class AppState {
                         enabled: true,
                         watchConfig: settings.showForUpdates,
                         forceRecapture: forceRecaptureAll,
+                        ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                         rescanBoundsProvider: { [weak self] in
                             self?.catalogService.liveOnscreenBounds(for: chunkItems) ?? [:]
                         }
@@ -2468,6 +2531,7 @@ final class AppState {
                                 enabled: true,
                                 watchConfig: settings.showForUpdates,
                                 forceRecapture: forceRecaptureAll,
+                                ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                                 rescanBoundsProvider: { [weak self] in
                                     self?.catalogService.liveOnscreenBounds(for: retryItems) ?? [:]
                                 }
@@ -2484,7 +2548,7 @@ final class AppState {
             if allowGlobalSuspensionPass && !compatBundles.isEmpty && !Task.isCancelled {
                 let compatSet = Set(compatBundles)
                 attemptedCompatBootstrapBundlesThisSession.formUnion(compatSet)
-                let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: 2.4)
+                let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: 4.5)
                 let suspensionLease = nativeHidingService.beginGlobalSuspension(reason: "glyphBootstrapCompat")
 
                 let scanned = await waitForSettledScan(
@@ -2555,6 +2619,7 @@ final class AppState {
                             isAllExpandedForOrganizing: false,
                             allowUncachedDuringOverflow: true,
                             allowTargetedCompatDuringExpandedOverflow: usedExpandedOverflowTargetedCompat,
+                            ownStatusItemFrames: separatorEngine.liveVisibleStatusItemFramesInCG(),
                             rescanBoundsProvider: { [weak self] in
                                 self?.catalogService.liveOnscreenBounds(for: compatItems) ?? [:]
                             }
@@ -2575,6 +2640,7 @@ final class AppState {
             }
 
             try? await Task.sleep(for: .milliseconds(160))
+            self.lastScanDate = Date()
             if !Task.isCancelled {
                 await refreshCatalog(captureSnapshots: false)
             }
@@ -2601,6 +2667,7 @@ final class AppState {
         invalidateCatalogScanDetectors()
         attemptedDriftHealBundlesForCurrentCycle.removeAll()
         controlCenterVisibilityService.invalidateCachedHiddenState()
+        catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
         if isFocusModeActive {
             isFocusModeActive = false
             let restore = preFocusMode ?? (settings.startCollapsedOnLaunch ? .collapsed : .hiddenExpandedInline)
@@ -2675,10 +2742,11 @@ final class AppState {
             lastExplicitExpandAt = Date()
         }
         syncNativeHidingIfNeeded()
-        separatorEngine.applyMode(mode)
+        catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
+        separatorEngine.applySettings(settings, mode: mode, focusMode: false)
         scheduleAutoCollapseIfNeeded()
         Task {
-            let settleMs = (mode == .collapsed) ? 180 : 320
+            let settleMs = (mode == .collapsed) ? 180 : 950
             try? await Task.sleep(for: .milliseconds(settleMs))
             await refreshCatalog(captureSnapshots: mode == .hiddenExpandedInline || mode == .allExpandedForOrganizing)
         }
@@ -2692,6 +2760,7 @@ final class AppState {
     func resetMenuBarVisibility() {
         isFocusModeActive = false
         isOverflowCollapsed = false
+        isFloatingBarOpenedByShowForUpdates = false
         preFocusMode = nil
         preOverflowMode = nil
         let allKnownBundles = knownThirdPartyMenuBarBundleIDs()
@@ -2708,7 +2777,7 @@ final class AppState {
         nativeHidingService.deactivateAll()
         controlCenterVisibilityService.restoreAllAndDeactivate(
             menuBarPrefs: systemMenuBarPrefs,
-            additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
+            additionalForceAllowBundles: allKnownBundles
         )
         separatorEngine.isNativeHidingActive = false
         setTemporaryAppMenusHidden(false)
@@ -2716,6 +2785,7 @@ final class AppState {
         isFloatingBarVisible = false
         displayMode = .allExpandedForOrganizing
         separatorEngine.forceRestoreAllIconsAndAnchors()
+        separatorEngine.applySettings(settings, mode: .allExpandedForOrganizing, focusMode: false)
         Task {
             try? await Task.sleep(for: .milliseconds(220))
             await refreshCatalog(captureSnapshots: true)
@@ -2807,13 +2877,14 @@ final class AppState {
             } else {
                 catalogService.invalidateKnownEmptyPIDs(for: targetPIDs)
             }
-            let scanned = catalogService.scanMenuBarItems(
+            let scanned = await catalogService.scanMenuBarItems(
                 boundaries: separatorEngine.currentBoundaries(),
                 ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
                 profile: settings.activeProfile,
                 preferredMenuBarPositions: systemMenuBarPrefs.readPreferredMenuBarPositions(),
                 ignoreDividerGeometryForSavedRules: true,
-                defaultSectionForUnsaved: settings.newItemsDefaultSection
+                defaultSectionForUnsaved: settings.newItemsDefaultSection,
+                onlyPIDs: targetPIDs.isEmpty ? nil : targetPIDs
             )
             let isTargetPIDAlive = target.pid > 0
                 && (NSRunningApplication(processIdentifier: target.pid)?.isTerminated == false)
@@ -3311,6 +3382,7 @@ final class AppState {
                         enabled: true,
                         allowUncachedDuringOverflow: true,
                         allowTargetedCompatDuringExpandedOverflow: self.activeActivationToggledOverflow,
+                        ownStatusItemFrames: self.separatorEngine.liveVisibleStatusItemFramesInCG(),
                         rescanBoundsProvider: { [weak self] in
                             self?.catalogService.liveOnscreenBounds(for: [targetToClick]) ?? [:]
                         }
@@ -3322,8 +3394,9 @@ final class AppState {
             }
             guard self.activationGeneration == gen && !Task.isCancelled else { return }
             let preClickPIDs = MenuBarReorderService.relatedProcessIDs(for: targetToClick)
-            let preClickPopoverIDs = MenuBarReorderService.visibleStatusPopoverWindowIDs(for: preClickPIDs)
-            let preClickRegularWindowIDs = MenuBarReorderService.visibleRegularDesktopWindowIDs(for: preClickPIDs)
+            let preClickWindows = MenuBarReorderService.observeVisibleWindowsSinglePass(for: preClickPIDs)
+            let preClickPopoverIDs = preClickWindows.popoverWindowIDs
+            let preClickRegularWindowIDs = preClickWindows.desktopWindowIDs
             let preClickPopupMenuIDs = MenuBarReorderService.visiblePopupMenuWindowIDs()
             var temporarilyRevealed = false
             let ok = await self.reorderService.activateItem(
@@ -3384,9 +3457,10 @@ final class AppState {
 
                     while !Task.isCancelled {
                         let nowPIDs = MenuBarReorderService.relatedProcessIDs(for: targetToClick)
-                        let hasNewStatusPopover = !MenuBarReorderService.visibleStatusPopoverWindowIDs(for: nowPIDs).subtracting(preClickPopoverIDs).isEmpty
+                        let nowWindows = MenuBarReorderService.observeVisibleWindowsSinglePass(for: nowPIDs)
+                        let hasNewStatusPopover = !nowWindows.popoverWindowIDs.subtracting(preClickPopoverIDs).isEmpty
                         let hasNewPopupMenu = !MenuBarReorderService.visiblePopupMenuWindowIDs().subtracting(preClickPopupMenuIDs).isEmpty
-                        let hasNewRegularWindow = !MenuBarReorderService.visibleRegularDesktopWindowIDs(for: nowPIDs).subtracting(preClickRegularWindowIDs).isEmpty
+                        let hasNewRegularWindow = !nowWindows.desktopWindowIDs.subtracting(preClickRegularWindowIDs).isEmpty
                         let inMenuBar = (NSScreen.main ?? NSScreen.screens.first)
                             .map { NSEvent.mouseLocation.y >= $0.frame.maxY - 44 } ?? false
                         let isOpen = hasNewStatusPopover || hasNewPopupMenu
@@ -3543,6 +3617,7 @@ final class AppState {
             if targetSection == .alwaysShown {
                 automaticOverflowBundleIDs.remove(item.bundleIdentifier)
                 recentlyLaunchedBundleIDs[item.bundleIdentifier] = Date()
+                controlCenterVisibilityService.enqueueExplicitForceAllow(bundleID: item.bundleIdentifier)
             } else {
                 clearLaunchProtection(forBundleID: item.bundleIdentifier)
                 clearLaunchGlyphCaptureGrace(forBundleID: item.bundleIdentifier)
@@ -3563,7 +3638,11 @@ final class AppState {
                         for: [item],
                         enabled: true,
                         watchConfig: self.settings.showForUpdates,
-                        forceRecapture: true
+                        forceRecapture: true,
+                        ownStatusItemFrames: self.separatorEngine.liveVisibleStatusItemFramesInCG(),
+                        rescanBoundsProvider: { [weak self] in
+                            self?.catalogService.liveOnscreenBounds(for: [item]) ?? [:]
+                        }
                     )
                     self.recomputeAutomaticOverflowIfNeeded()
                     self.syncNativeHidingIfNeeded()
@@ -3571,7 +3650,7 @@ final class AppState {
                         self.performPhysicalMoveTask(item: item, to: targetSection, previousSavedSection: previousSavedSection)
                         return
                     }
-                    try? await Task.sleep(for: .milliseconds(260))
+                    try? await Task.sleep(for: .milliseconds(920))
                     await self.refreshCatalog(captureSnapshots: true)
                 }
                 return
@@ -3585,7 +3664,7 @@ final class AppState {
             }
             statusBannerMessage = "✓ \(item.displayName) → \(l10n.sectionTitle(targetSection))"
             Task {
-                try? await Task.sleep(for: .milliseconds(260))
+                try? await Task.sleep(for: .milliseconds(920))
                 await refreshCatalog(captureSnapshots: true)
             }
             return
@@ -3619,18 +3698,20 @@ final class AppState {
             let ccLease = (effectiveHidingEngine == .controlCenterNative && controlCenterVisibilityService.isActive)
                 ? controlCenterVisibilityService.beginGlobalSuspension(reason: "moveItem")
                 : nil
+            var activeNativeLease = nativeLease
+            var activeCCLease = ccLease
             defer {
                 isReordering = false
-                if let nativeLease {
-                    nativeHidingService.endGlobalSuspension(nativeLease)
+                if let l = activeNativeLease {
+                    nativeHidingService.endGlobalSuspension(l)
                 }
-                if let ccLease {
-                    controlCenterVisibilityService.endGlobalSuspension(ccLease)
+                if let l = activeCCLease {
+                    controlCenterVisibilityService.endGlobalSuspension(l)
                 }
                 syncNativeHidingIfNeeded()
             }
 
-            if nativeLease != nil || ccLease != nil {
+            if activeNativeLease != nil || activeCCLease != nil {
                 separatorEngine.isNativeHidingActive = false
                 try? await Task.sleep(for: .milliseconds(160))
             }
@@ -3667,8 +3748,17 @@ final class AppState {
                 }
             }
 
+            if let l = activeNativeLease {
+                activeNativeLease = nil
+                nativeHidingService.endGlobalSuspension(l)
+            }
+            if let l = activeCCLease {
+                activeCCLease = nil
+                controlCenterVisibilityService.endGlobalSuspension(l)
+            }
             syncNativeHidingIfNeeded()
             separatorEngine.applySettings(settings, mode: priorMode, focusMode: isFocusModeActive)
+            isReordering = false
             try? await Task.sleep(for: .milliseconds(220))
             await refreshCatalog(captureSnapshots: true)
         }
@@ -3717,6 +3807,7 @@ final class AppState {
     }
 
     func shiftItemWithinSection(_ item: MenuBarItemSnapshot, towardLeft: Bool) {
+        let previousItemOrder = settings.activeProfile.itemOrder
         let didUpdateOrder = shiftProfileItemOrder(for: item, towardLeft: towardLeft)
         // In macOS 27 Native Mode, hidden/concealed items have no live menu bar window ID to drag;
         // persisting `itemOrder` updates Floating Bar & Organizer instantaneously without flashing the menu bar.
@@ -3735,25 +3826,27 @@ final class AppState {
             let ccLease = (effectiveHidingEngine == .controlCenterNative && controlCenterVisibilityService.isActive)
                 ? controlCenterVisibilityService.beginGlobalSuspension(reason: "shiftItem")
                 : nil
+            var activeNativeLease = nativeLease
+            var activeCCLease = ccLease
             defer {
                 isReordering = false
-                if let nativeLease {
-                    nativeHidingService.endGlobalSuspension(nativeLease)
+                if let l = activeNativeLease {
+                    nativeHidingService.endGlobalSuspension(l)
                 }
-                if let ccLease {
-                    controlCenterVisibilityService.endGlobalSuspension(ccLease)
+                if let l = activeCCLease {
+                    controlCenterVisibilityService.endGlobalSuspension(l)
                 }
                 syncNativeHidingIfNeeded()
             }
 
-            if nativeLease != nil || ccLease != nil {
+            if activeNativeLease != nil || activeCCLease != nil {
                 separatorEngine.isNativeHidingActive = false
                 try? await Task.sleep(for: .milliseconds(180))
             }
 
             let priorMode = displayMode
-            let liveItems: [MenuBarItemSnapshot] = (nativeLease != nil || ccLease != nil)
-                ? catalogService.scanMenuBarItems(
+            let liveItems: [MenuBarItemSnapshot] = (activeNativeLease != nil || activeCCLease != nil)
+                ? await catalogService.scanMenuBarItems(
                     boundaries: separatorEngine.currentBoundaries(),
                     ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
                     profile: settings.activeProfile,
@@ -3775,6 +3868,14 @@ final class AppState {
                 activeProfile: settings.activeProfile
             )
 
+            @MainActor func rollbackItemOrderIfNeeded() {
+                if didUpdateOrder,
+                   let pIdx = settings.profiles.firstIndex(where: { $0.id == settings.activeProfileId }) {
+                    settings.profiles[pIdx].itemOrder = previousItemOrder
+                    saveSettings()
+                }
+            }
+
             switch outcome {
             case .success:
                 if hasMenuBarPlistAccess {
@@ -3782,14 +3883,27 @@ final class AppState {
                 }
                 statusBannerMessage = "✓ \(item.displayName)"
             case .needsAccessibilityPermission:
+                rollbackItemOrderIfNeeded()
                 onRequestShowPermissionHUD?(.accessibility)
             case .itemPinnedBySystem:
+                rollbackItemOrderIfNeeded()
                 statusBannerMessage = "🔒 \(item.displayName)"
             case .boundsUnavailable, .dragDidNotMove:
+                rollbackItemOrderIfNeeded()
                 statusBannerMessage = "⚠ \(item.displayName)"
             }
 
+            if let l = activeNativeLease {
+                activeNativeLease = nil
+                nativeHidingService.endGlobalSuspension(l)
+            }
+            if let l = activeCCLease {
+                activeCCLease = nil
+                controlCenterVisibilityService.endGlobalSuspension(l)
+            }
+            syncNativeHidingIfNeeded()
             separatorEngine.applySettings(settings, mode: priorMode, focusMode: isFocusModeActive)
+            isReordering = false
             try? await Task.sleep(for: .milliseconds(180))
             await refreshCatalog(captureSnapshots: true)
         }
@@ -3828,6 +3942,7 @@ final class AppState {
                     activeProfile: settings.activeProfile
                 )
                 separatorEngine.applySettings(settings, mode: priorMode, focusMode: isFocusModeActive)
+                isReordering = false
                 try? await Task.sleep(for: .milliseconds(180))
                 await refreshCatalog(captureSnapshots: true)
             }
@@ -3836,31 +3951,46 @@ final class AppState {
         }
     }
 
+    func confirmAndApplySmartOrganization() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.confirmSmartOrganizeTitle
+        alert.informativeText = l10n.confirmSmartOrganizeMessage
+        alert.addButton(withTitle: l10n.confirmActionBtn)
+        alert.addButton(withTitle: l10n.cancelBtn)
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            applySmartOrganization()
+        }
+    }
+
     func applySmartOrganization() {
+        _ = try? store.saveRollingSnapshot(settings)
+        refreshSnapshots()
         invalidateCatalogScanDetectors()
         catalogService.invalidateCaptureGeneration()
         catalogService.invalidateKnownEmptyPIDs()
         enqueueReorder { [weak self] in
             guard let self else { return }
             isReordering = true
-            let nativeLease = (effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive)
+            var activeNativeLease = (effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive)
                 ? nativeHidingService.beginGlobalSuspension(reason: "smartOrganize")
                 : nil
-            let ccLease = (effectiveHidingEngine == .controlCenterNative && controlCenterVisibilityService.isActive)
+            var activeCCLease = (effectiveHidingEngine == .controlCenterNative && controlCenterVisibilityService.isActive)
                 ? controlCenterVisibilityService.beginGlobalSuspension(reason: "smartOrganize")
                 : nil
             defer {
                 isReordering = false
-                if let nativeLease {
-                    nativeHidingService.endGlobalSuspension(nativeLease)
+                if let l = activeNativeLease {
+                    nativeHidingService.endGlobalSuspension(l)
                 }
-                if let ccLease {
-                    controlCenterVisibilityService.endGlobalSuspension(ccLease)
+                if let l = activeCCLease {
+                    controlCenterVisibilityService.endGlobalSuspension(l)
                 }
                 syncNativeHidingIfNeeded()
             }
 
-            if nativeLease != nil || ccLease != nil {
+            if activeNativeLease != nil || activeCCLease != nil {
                 separatorEngine.isNativeHidingActive = false
             }
 
@@ -3869,16 +3999,27 @@ final class AppState {
             try? await Task.sleep(for: .milliseconds(160))
             await refreshCatalog(captureSnapshots: false)
 
-            for item in items {
-                let recommended = LayoutClassifier.recommendedSection(
-                    bundleIdentifier: item.bundleIdentifier,
-                    title: item.displayName
-                )
-                updateProfileRule(for: item.key, section: recommended)
-                if item.section != recommended && item.isMovable && isAccessibilityGranted {
+            let itemsSnapshot = items
+            var changedMoves: [(item: MenuBarItemSnapshot, target: MenuBarSection)] = []
+            if let pIdx = settings.profiles.firstIndex(where: { $0.id == settings.activeProfileId }) {
+                for item in itemsSnapshot {
+                    let recommended = LayoutClassifier.recommendedSection(
+                        bundleIdentifier: item.bundleIdentifier,
+                        title: item.displayName
+                    )
+                    settings.profiles[pIdx].itemSections[item.key.canonicalID] = recommended
+                    if item.section != recommended && item.isMovable && isAccessibilityGranted {
+                        changedMoves.append((item, recommended))
+                    }
+                }
+                saveSettings()
+            }
+
+            for move in changedMoves {
+                if effectiveHidingEngine == .classicSpacer || isUsingClassicFallback(forBundleID: move.item.bundleIdentifier) {
                     _ = await reorderService.moveItem(
-                        item,
-                        to: recommended,
+                        move.item,
+                        to: move.target,
                         catalog: catalogService,
                         separatorEngine: separatorEngine,
                         activeProfile: settings.activeProfile,
@@ -3892,8 +4033,18 @@ final class AppState {
                 ? .collapsed
                 : priorMode
             displayMode = targetMode
+            if let l = activeNativeLease {
+                activeNativeLease = nil
+                nativeHidingService.endGlobalSuspension(l)
+            }
+            if let l = activeCCLease {
+                activeCCLease = nil
+                controlCenterVisibilityService.endGlobalSuspension(l)
+            }
             syncNativeHidingIfNeeded()
-            separatorEngine.applyMode(targetMode)
+            separatorEngine.applySettings(settings, mode: targetMode, focusMode: isFocusModeActive)
+            isReordering = false
+            try? await Task.sleep(for: .milliseconds(220))
             await refreshCatalog(captureSnapshots: true)
             statusBannerMessage = "✓ \(l10n.smartOrganizeBtn)"
         }
@@ -3968,7 +4119,7 @@ final class AppState {
             await refreshCatalog(captureSnapshots: true)
             return
         }
-        guard isAccessibilityGranted else {
+        guard isAccessibilityGranted, settings.layoutMode == .live else {
             await refreshCatalog(captureSnapshots: true)
             return
         }
@@ -3978,21 +4129,27 @@ final class AppState {
             return
         }
 
-        let priorMode = displayMode
-        for item in items {
-            if let desired = rules[item.key.canonicalID], desired != item.section, item.isMovable {
-                _ = await reorderService.moveItem(
-                    item,
-                    to: desired,
-                    catalog: catalogService,
-                    separatorEngine: separatorEngine,
-                    activeProfile: settings.activeProfile,
-                    systemMenuBarPrefs: systemMenuBarPrefs
-                )
+        await enqueueReorder { [weak self] in
+            guard let self else { return }
+            self.isReordering = true
+            defer { self.isReordering = false }
+            let priorMode = self.displayMode
+            for item in self.items {
+                if let desired = rules[item.key.canonicalID], desired != item.section, item.isMovable {
+                    _ = await self.reorderService.moveItem(
+                        item,
+                        to: desired,
+                        catalog: self.catalogService,
+                        separatorEngine: self.separatorEngine,
+                        activeProfile: self.settings.activeProfile,
+                        systemMenuBarPrefs: self.systemMenuBarPrefs
+                    )
+                }
             }
-        }
-        separatorEngine.applyMode(priorMode)
-        await refreshCatalog(captureSnapshots: true)
+            self.separatorEngine.applyMode(priorMode)
+            self.isReordering = false
+            await self.refreshCatalog(captureSnapshots: true)
+        }.value
     }
 
     func updateProfileRule(for key: MenuBarItemKey, section: MenuBarSection) {
@@ -4090,9 +4247,60 @@ final class AppState {
         saveSettings()
     }
 
+    func scheduleSave(delayMs: Int = 300) {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.saveDebounceTask = nil
+            self.saveSettings()
+        }
+    }
+
+    private func schedulePostTransitionSnapshotRefresh(delayMs: Int = 950) {
+        postTransitionSnapshotTask?.cancel()
+        postTransitionSnapshotTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, !self.isReordering else { return }
+            await self.refreshCatalog(captureSnapshots: self.isAnySnapshotUIOpen)
+        }
+    }
+
+    func confirmAndDeleteProfile(id: UUID) {
+        guard settings.profiles.count > 1,
+              let profile = settings.profiles.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.confirmDeleteProfileTitle
+        alert.informativeText = l10n.confirmDeleteProfileMessage(profile.name)
+        alert.addButton(withTitle: l10n.confirmActionBtn)
+        alert.addButton(withTitle: l10n.cancelBtn)
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        _ = try? store.saveRollingSnapshot(settings)
+        refreshSnapshots()
+        let wasActive = (settings.activeProfileId == id)
+        settings.profiles.removeAll { $0.id == id }
+        settings.triggers.removeAll { trigger in
+            if case .switchProfile(let targetID) = trigger.action {
+                return targetID == id
+            }
+            return false
+        }
+        if wasActive, let fallback = settings.profiles.first {
+            switchProfile(to: fallback.id)
+        } else {
+            saveSettings()
+        }
+    }
+
     @discardableResult
     func saveSettings() -> Bool {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
         settings.useNativeMacOS27Hiding = (settings.hidingEngine != .classicSpacer)
+        catalogService.currentL10n = l10n
         var saveError: Error?
         do {
             try store.save(settings)
@@ -4125,7 +4333,7 @@ final class AppState {
     private func syncLiveRightOfToggleSectionsToActiveProfile() {
         guard let idx = settings.profiles.firstIndex(where: { $0.id == settings.activeProfileId }),
               let mainMinX = separatorEngine.currentBoundaries().mainToggleMinX,
-              mainMinX > 100 else {
+              mainMinX >= ScreenMenuBarBounds.minQuartzX() + 40 else {
             return
         }
         // Only promote items physically sitting to the right of `•••` (mainToggle) to `.alwaysShown`,
@@ -4170,13 +4378,14 @@ final class AppState {
         if engine != .controlCenterNative {
             controlCenterVisibilityService.restoreAllAndDeactivate(
                 menuBarPrefs: systemMenuBarPrefs,
-                additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
+                additionalForceAllowBundles: []
             )
         }
         if engine != .assessmentMode {
             nativeHidingService.deactivateAll()
         }
 
+        catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
         settings.hasMigratedToNativeMacOS27Default = true
         settings.hidingEngine = engine
         settings.useNativeMacOS27Hiding = (engine != .classicSpacer)
@@ -4188,10 +4397,7 @@ final class AppState {
         }
 
         separatorEngine.applyMode(displayMode)
-        Task {
-            try? await Task.sleep(for: .milliseconds(160))
-            await refreshCatalog(captureSnapshots: true)
-        }
+        schedulePostTransitionSnapshotRefresh(delayMs: 950)
     }
 
     private func activeRecentlyLaunchedBundles(now: Date = Date()) -> Set<String> {
@@ -4512,38 +4718,6 @@ final class AppState {
 
             var ccHealthy = false
             if hasControlCenterPlistAccess {
-                let concealedLower = Set(plan.concealedBundleIDs.map { $0.lowercased() })
-                let alwaysShownBundles: Set<String>
-                if concealShown {
-                    alwaysShownBundles = []
-                } else {
-                    var allowed = knownThirdPartyMenuBarBundleIDs(excluding: concealedLower)
-                    for item in items where item.section == .alwaysShown && !item.bundleIdentifier.isEmpty {
-                        if !concealedLower.contains(item.bundleIdentifier.lowercased()) {
-                            allowed.insert(item.bundleIdentifier)
-                        }
-                    }
-                    for (key, sec) in settings.activeProfile.itemSections where sec == .alwaysShown {
-                        let bid = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
-                        if !bid.isEmpty && !concealedLower.contains(bid.lowercased()) {
-                            allowed.insert(bid)
-                        }
-                    }
-                    if displayMode == .hiddenExpandedInline {
-                        for item in items where item.section == .hidden && !item.bundleIdentifier.isEmpty {
-                            if !concealedLower.contains(item.bundleIdentifier.lowercased()) {
-                                allowed.insert(item.bundleIdentifier)
-                            }
-                        }
-                        for (key, sec) in settings.activeProfile.itemSections where sec == .hidden {
-                            let bid = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
-                            if !bid.isEmpty && !concealedLower.contains(bid.lowercased()) {
-                                allowed.insert(bid)
-                            }
-                        }
-                    }
-                    alwaysShownBundles = allowed
-                }
                 var protected = NativeHidingPlanner.protectedBundleIDs
                 if let ownBid = Bundle.main.bundleIdentifier, !ownBid.isEmpty {
                     protected.insert(ownBid)
@@ -4556,12 +4730,13 @@ final class AppState {
                     protectedBundles: protected,
                     runningAppPathsByBundleLower: RunningAppCache.shared.appPathsByBundleLower,
                     runningAppExecutablePathsByBundleLower: RunningAppCache.shared.executablePathsByBundleLower,
-                    alwaysShownBundles: alwaysShownBundles,
+                    alwaysShownBundles: [],
                     extraTemporaryRevealBundles: concealShown ? [] : activeLaunchGlyphCaptureBundles(),
                     menuBarPrefs: systemMenuBarPrefs
                 )
                 if controlCenterVisibilityService.activeConcealedBundleIDs != prevConcealed {
-                    catalogService.invalidateCaptureGeneration()
+                    catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
+                    schedulePostTransitionSnapshotRefresh(delayMs: 950)
                 }
 
                 // In Control Center Native Mode, stay healthy as long as plist access works;
@@ -4593,7 +4768,12 @@ final class AppState {
                 let shouldDividerUseNative = (nativeHidingService.lastErrorDescription == nil)
                 separatorEngine.isNativeHidingActive = shouldDividerUseNative
                 probeFocusBeforeActivatingAssertionIfNeeded(plan: plan)
+                let prevAssessmentConcealed = nativeHidingService.activeConcealedBundleIDs
                 nativeHidingService.reconcile(plan: plan)
+                if nativeHidingService.activeConcealedBundleIDs != prevAssessmentConcealed {
+                    catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
+                    schedulePostTransitionSnapshotRefresh(delayMs: 950)
+                }
                 isNativeHidingCurrentlyActive = nativeHidingService.isAssertionActive
                 nativeHidingConcealedCount = nativeHidingService.activeConcealedBundleIDs.count
                 nativeHidingLastError = nativeHidingService.lastErrorDescription
@@ -4629,7 +4809,7 @@ final class AppState {
         if controlCenterVisibilityService.isActive || !controlCenterVisibilityService.activeConcealedBundleIDs.isEmpty {
             controlCenterVisibilityService.restoreAllAndDeactivate(
                 menuBarPrefs: systemMenuBarPrefs,
-                additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
+                additionalForceAllowBundles: []
             )
         }
         controlCenterLastError = nil
@@ -4641,7 +4821,12 @@ final class AppState {
             && (nativeHidingService.lastErrorDescription == nil)
         separatorEngine.isNativeHidingActive = shouldDividerUseNative
         probeFocusBeforeActivatingAssertionIfNeeded(plan: plan)
+        let prevAssessmentConcealed = nativeHidingService.activeConcealedBundleIDs
         nativeHidingService.reconcile(plan: plan)
+        if nativeHidingService.activeConcealedBundleIDs != prevAssessmentConcealed {
+            catalogService.recordHidingLayoutTransition(cooldownSeconds: 0.92)
+            schedulePostTransitionSnapshotRefresh(delayMs: 950)
+        }
 
         isNativeHidingCurrentlyActive = nativeHidingService.isAssertionActive
         nativeHidingConcealedCount = nativeHidingService.activeConcealedBundleIDs.count
@@ -5067,6 +5252,23 @@ final class AppState {
         hygieneMetrics = hygieneService.collectMetrics(from: items, clickCounts: settings.itemClickCounts)
     }
 
+    func confirmAndQuitMenuBarApp(pid: Int32, appName: String? = nil) {
+        let resolvedName = appName
+            ?? items.first(where: { $0.pid == pid })?.ownerName
+            ?? RunningAppCache.shared.entry(forPID: pid)?.localizedName
+            ?? "PID \(pid)"
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.confirmQuitAppTitle
+        alert.informativeText = l10n.confirmQuitAppMessage(resolvedName)
+        alert.addButton(withTitle: l10n.confirmActionBtn)
+        alert.addButton(withTitle: l10n.cancelBtn)
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            quitMenuBarApp(pid: pid)
+        }
+    }
+
     func quitMenuBarApp(pid: Int32) {
         let bundleID = items.first(where: { $0.pid == pid })?.bundleIdentifier
         if hygieneService.terminateApp(pid: pid, bundleIdentifier: bundleID) {
@@ -5129,7 +5331,9 @@ final class AppState {
         case "settings":
             onRequestOpenSettings?()
         case "organize":
-            toggleOrganizeMode()
+            if confirmURLAction(l10n.urlActionToggleOrganize) {
+                toggleOrganizeMode()
+            }
         case "focus":
             switch queryDict["state"]?.lowercased() {
             case "on":
@@ -5140,6 +5344,7 @@ final class AppState {
                 toggleFocusMode()
             }
         case "closewindows":
+            isFloatingBarOpenedByShowForUpdates = false
             onRequestHideFloatingBar?()
             isFloatingBarVisible = false
             onRequestCloseManagementWindows?()
@@ -5179,9 +5384,13 @@ final class AppState {
         case "diagnostics":
             switch queryDict["action"]?.lowercased() ?? "export" {
             case "start", "on", "enable":
-                setDiagnosticCaptureEnabled(true)
+                if confirmURLAction(l10n.urlActionDiagnosticsStart) {
+                    setDiagnosticCaptureEnabled(true)
+                }
             case "stop", "off", "disable":
-                setDiagnosticCaptureEnabled(false)
+                if confirmURLAction(l10n.urlActionDiagnosticsStop) {
+                    setDiagnosticCaptureEnabled(false)
+                }
             case "clear":
                 if confirmURLAction(l10n.urlActionClearLogs) {
                     clearDiagnosticLogs()
@@ -5189,6 +5398,7 @@ final class AppState {
             case "open":
                 openDiagnosticLogsDirectory()
             default:
+                guard confirmURLAction(l10n.urlActionDiagnosticsExport) else { return }
                 let targetURL = DiagnosticService.defaultExportZipURL(
                     logsDirectoryURL: DiagnosticRecorder.shared.logsDirectoryURL
                 )
@@ -5203,7 +5413,8 @@ final class AppState {
             }
         case "preset":
             if let name = queryDict["name"],
-               let match = settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) {
+               let match = settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(name) }),
+               confirmURLAction("\(l10n.urlActionSwitchProfile): \(match.name)") {
                 switchProfile(to: match.id)
             }
         case "notify":
@@ -5216,9 +5427,9 @@ final class AppState {
                         source: queryDict["source"] ?? "Agent",
                         state: queryDict["state"] ?? "running",
                         title: queryDict["title"] ?? "Task running",
-                        focusBundle: queryDict["focusBundle"] ?? ""
+                        focusBundle: ""
                     )
-                    toppingsService.upsertAgentStatus(entry)
+                    toppingsService.upsertAgentStatus(entry, notifyUser: true, allowExternalFocusBundle: false)
                 }
                 onRequestSyncToppingsIsland?()
             }
@@ -5280,31 +5491,18 @@ final class AppState {
     }
 
     private func updateMenuBarStylingOverlay(boundaries: DividerBoundaries) {
-        let minScreenX = ScreenMenuBarBounds.minQuartzX()
-        let notchRightFloor = Double((NSScreen.main ?? NSScreen.screens.first)?.auxiliaryTopRightArea?.minX ?? 0)
-        let visibleXs = items.filter { !$0.isOffscreen && ScreenMenuBarBounds.isOnscreen($0.bounds) }.map(\.bounds.x)
-        // Include macOS 27.3+ compact Live Activity pills and system overflow chevrons on the right
-        // side of the menu bar so the split-pill styling backdrop wraps them cleanly.
-        let liveActivityXs = catalogService.lastLiveActivityFrames
-            .map { Double($0.minX) }
-            .filter { $0 >= max(minScreenX - 2.0, notchRightFloor - 2.0) }
-        let overflowXs = catalogService.lastOverflowIndicatorFrames
-            .map { Double($0.minX) }
-            .filter { $0 >= max(minScreenX - 2.0, notchRightFloor - 2.0) }
-        let candidateMinX = (
-            [boundaries.mainToggleMinX, boundaries.hiddenDividerMinX]
-                + visibleXs.map { Optional($0) }
-                + liveActivityXs.map { Optional($0) }
-                + overflowXs.map { Optional($0) }
-        )
-            .compactMap { $0 }
-            .filter { $0 >= minScreenX - 2.0 }
-            .min()
+        var rightFrames: [CGRect] = []
+        for item in items where !item.isOffscreen && ScreenMenuBarBounds.isOnscreen(item.bounds) {
+            rightFrames.append(item.bounds.cgRect)
+        }
+        rightFrames.append(contentsOf: catalogService.lastLiveActivityFrames)
+        rightFrames.append(contentsOf: catalogService.lastOverflowIndicatorFrames)
+        rightFrames.append(contentsOf: separatorEngine.liveVisibleStatusItemFramesInCG())
         let leftMax = catalogService.frontmostAppMenuRightEdge().map { Double($0) }
 
         appearanceOverlay.update(
             styling: settings.menuBarStyling,
-            visibleRightGroupMinX: candidateMinX,
+            visibleRightItemFrames: rightFrames,
             leftAppMenuMaxX: leftMax
         )
     }
@@ -5368,6 +5566,7 @@ final class AppState {
         var ccLease: UUID?
         if settings.activeProfile.preferFloatingBar {
             if !isFloatingBarVisible {
+                isFloatingBarOpenedByShowForUpdates = true
                 onRequestShowFloatingBar?()
                 isFloatingBarVisible = true
             }
@@ -5401,8 +5600,11 @@ final class AppState {
                 return
             }
             if self.settings.activeProfile.preferFloatingBar {
-                self.onRequestHideFloatingBar?()
-                self.isFloatingBarVisible = false
+                if self.isFloatingBarOpenedByShowForUpdates {
+                    self.isFloatingBarOpenedByShowForUpdates = false
+                    self.onRequestHideFloatingBar?()
+                    self.isFloatingBarVisible = false
+                }
             } else {
                 if let activeLease {
                     self.nativeHidingService.endGlobalSuspension(activeLease)
@@ -5598,7 +5800,7 @@ final class AppState {
         RunningAppCache.shared.recordTermination(pid: pid)
         invalidateCatalogScanDetectors()
         catalogService.invalidateKnownEmptyPIDs(pid: pid)
-        launchProbeTasksByPID[pid]?.cancel()
+        launchProbeTasksByPID[pid]?.task.cancel()
         launchProbeTasksByPID.removeValue(forKey: pid)
         if let bundleID, !bundleID.isEmpty {
             clearLaunchProtection(forBundleID: bundleID)
@@ -5719,13 +5921,19 @@ final class AppState {
             return
         }
         if bundleID.lowercased().hasPrefix("com.apple.") {
-            launchProbeTasksByPID[pid]?.cancel()
-            launchProbeTasksByPID[pid] = Task { @MainActor [weak self] in
-                defer { self?.launchProbeTasksByPID.removeValue(forKey: pid) }
+            launchProbeTasksByPID[pid]?.task.cancel()
+            let probeToken = UUID()
+            let task = Task { @MainActor [weak self] in
+                defer {
+                    if self?.launchProbeTasksByPID[pid]?.id == probeToken {
+                        self?.launchProbeTasksByPID.removeValue(forKey: pid)
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(600))
                 guard !Task.isCancelled, let self, !app.isTerminated else { return }
                 await self.refreshCatalog(captureSnapshots: self.isAnySnapshotUIOpen)
             }
+            launchProbeTasksByPID[pid] = (probeToken, task)
             return
         }
 
@@ -5754,10 +5962,13 @@ final class AppState {
             return path.hasSuffix("/") ? path : "\(path)/"
         }()
 
-        launchProbeTasksByPID[pid]?.cancel()
-        launchProbeTasksByPID[pid] = Task { @MainActor [weak self] in
+        launchProbeTasksByPID[pid]?.task.cancel()
+        let probeToken = UUID()
+        let probeTask = Task { @MainActor [weak self] in
             defer {
-                self?.launchProbeTasksByPID.removeValue(forKey: pid)
+                if self?.launchProbeTasksByPID[pid]?.id == probeToken {
+                    self?.launchProbeTasksByPID.removeValue(forKey: pid)
+                }
                 if grantedHiddenLaunchGrace, let self, !bundleID.isEmpty {
                     self.clearLaunchGlyphCaptureGrace(forBundleID: bundleID)
                     self.grantConcealmentTransitionGrace(forBundles: [bundleID], duration: 1.8)
@@ -5862,12 +6073,13 @@ final class AppState {
                 if !hasStatusItem && savedSectionForBundle == nil {
                     let isCandidate = self.isLikelyStandaloneMenuBarAppCandidate(app, bundleID: bundleID)
                     if isCandidate {
-                        let quickScan = self.catalogService.scanMenuBarItems(
+                        let quickScan = await self.catalogService.scanMenuBarItems(
                             boundaries: self.separatorEngine.currentBoundaries(),
                             ownWindowNumbers: self.separatorEngine.ownStatusWindowNumbers(),
                             profile: self.settings.activeProfile,
                             ignoreDividerGeometryForSavedRules: (self.effectiveHidingEngine != .classicSpacer),
-                            defaultSectionForUnsaved: self.settings.newItemsDefaultSection
+                            defaultSectionForUnsaved: self.settings.newItemsDefaultSection,
+                            onlyPIDs: [pid]
                         )
                         if quickScan.contains(where: { $0.pid == pid || (!bundleID.isEmpty && $0.bundleIdentifier == bundleID) }) {
                             await self.refreshCatalog(captureSnapshots: needsClassicCapture)
@@ -5897,13 +6109,14 @@ final class AppState {
                             return
                         }
                         let trappedOffscreen = matchedItems.isEmpty || matchedItems.allSatisfy(\.isOffscreen)
-                        if desiredSection == .alwaysShown && trappedOffscreen {
+                        if desiredSection == .alwaysShown && trappedOffscreen && self.settings.layoutMode == .live {
                             await self.enqueueReorder { [weak self] in
                                 await self?.reconcileNewlyLaunchedAppItems(pid: pid, bundleID: bundleID, targetSection: .alwaysShown)
                             }.value
                             return
                         }
                         if desiredSection != .alwaysShown,
+                           self.settings.layoutMode == .live,
                            let wronglyVisible = matchedItems.first(where: { !$0.isOffscreen && $0.isMovable }) {
                             self.moveItem(wronglyVisible, to: desiredSection)
                             return
@@ -5917,6 +6130,7 @@ final class AppState {
                 }
             }
         }
+        launchProbeTasksByPID[pid] = (probeToken, probeTask)
     }
 
     private func savedSectionPreference(forBundleID bundleID: String) -> MenuBarSection? {
@@ -5983,6 +6197,7 @@ final class AppState {
             separatorEngine.applyMode(.collapsed)
             try? await Task.sleep(for: .milliseconds(160))
         }
+        isReordering = false
         await refreshCatalog(captureSnapshots: true)
     }
 
@@ -5994,9 +6209,12 @@ final class AppState {
             while !Task.isCancelled {
                 let previewVisible = isLivePreviewVisiblyOpen
                 let needsFocusBannerWatch = nativeHidingService.isAssertionActive
-                let sleepStepMs = needsFocusBannerWatch
+                let needsWatchedUpdatesPoll = !previewVisible
+                    && settings.showForUpdates.isEnabled
+                    && displayMode == .collapsed
+                let sleepStepMs = (needsFocusBannerWatch || previewVisible)
                     ? 5000
-                    : (previewVisible ? 5000 : 15000)
+                    : (needsWatchedUpdatesPoll ? 15000 : 60000)
 
                 try? await Task.sleep(for: .milliseconds(sleepStepMs))
                 guard !Task.isCancelled else { break }
@@ -6025,10 +6243,23 @@ final class AppState {
                     sawFocusBannerPreviously = false
                 }
 
-                let targetFullIntervalMs = previewVisible
-                    ? 5000
-                    : 15000
-                guard (previewVisible ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs else { continue }
+                let targetFullIntervalMs = previewVisible ? 5000 : 60000
+                let shouldRunFullScan = (previewVisible ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs
+                if !shouldRunFullScan {
+                    if needsWatchedUpdatesPoll
+                        && !isReordering
+                        && !isBootstrappingHiddenGlyphs
+                        && !isTemporarilyActivatingItem {
+                        let changed = await catalogService.pollWatchedHiddenItemsForAXUpdates(
+                            items: items,
+                            watchConfig: settings.showForUpdates
+                        )
+                        if !changed.isEmpty && displayMode == .collapsed && settings.showForUpdates.isEnabled {
+                            handleShowForUpdates(changedItems: changed)
+                        }
+                    }
+                    continue
+                }
                 elapsedMs = 0
                 fullCatalogElapsedMs = 0
 
@@ -6093,7 +6324,10 @@ final class AppState {
             refreshDiagnosticCaptureStatus()
         }
 
-        let payload = DiagnosticService.collectPayload(from: self)
+        let payload = DiagnosticService.collectPayload(
+            from: self,
+            includeRawMenuTitles: includeRawMenuTitlesInDiagnostics
+        )
         do {
             let exportedURL = try await DiagnosticService.writeAndZip(
                 payload: payload,

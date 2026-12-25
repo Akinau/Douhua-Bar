@@ -195,6 +195,7 @@ struct DiagnosticRunningAppInfo: Codable, Sendable {
 }
 
 struct DiagnosticSnapshotPayload: Sendable {
+    let includeRawMenuTitles: Bool
     let bundleFolderName: String
     let deviceEnv: DiagnosticDeviceEnvironment
     let runtimeState: DiagnosticRuntimeState
@@ -227,7 +228,7 @@ enum DiagnosticService {
     private static let launchDate = Date()
 
     @MainActor
-    static func collectPayload(from appState: AppState) -> DiagnosticSnapshotPayload {
+    static func collectPayload(from appState: AppState, includeRawMenuTitles: Bool = false) -> DiagnosticSnapshotPayload {
         let now = Date()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -237,10 +238,11 @@ enum DiagnosticService {
         stampFormatter.dateFormat = "yyyyMMdd-HHmmss"
         let bundleFolderName = "DouhuaBar-Diagnostics-\(stampFormatter.string(from: now))"
 
-        let rawWindowsResult = collectRawMenuBarWindows()
+        let rawWindowsResult = collectRawMenuBarWindows(includeRawMenuTitles: includeRawMenuTitles)
         let axResult = collectRawAXExtras(
             from: appState.items,
-            rawWindows: rawWindowsResult.rows
+            rawWindows: rawWindowsResult.rows,
+            includeRawMenuTitles: includeRawMenuTitles
         )
         let runningApps = collectRelevantRunningApps(
             catalogItems: appState.items,
@@ -249,13 +251,43 @@ enum DiagnosticService {
 
         let deviceEnv = collectDeviceEnvironment(generatedAtISO: iso.string(from: now), appState: appState)
         let runtimeState = appState.buildDiagnosticRuntimeState(isoFormatter: iso)
-        let catalogEntries = appState.buildDiagnosticCatalogEntries()
-        let sanitizedSettings = DiagnosticPrivacyRedactor.sanitizedSettings(appState.settings)
+        let catalogEntries = appState.buildDiagnosticCatalogEntries().map { entry in
+            DiagnosticCatalogEntry(
+                canonicalID: DiagnosticPrivacyRedactor.redactCanonicalID(entry.canonicalID, includeRaw: includeRawMenuTitles),
+                displayName: DiagnosticPrivacyRedactor.redactMenuText(entry.displayName, includeRaw: includeRawMenuTitles),
+                ownerName: entry.ownerName,
+                bundleIdentifier: entry.bundleIdentifier,
+                pid: entry.pid,
+                windowID: entry.windowID,
+                section: entry.section,
+                isSystemItem: entry.isSystemItem,
+                isOffscreen: entry.isOffscreen,
+                isMovable: entry.isMovable,
+                bounds: entry.bounds,
+                liveWindowBounds: entry.liveWindowBounds,
+                hasLiveSnapshot: entry.hasLiveSnapshot,
+                snapshotWidth: entry.snapshotWidth,
+                snapshotHeight: entry.snapshotHeight,
+                clickCount: entry.clickCount,
+                axTitle: DiagnosticPrivacyRedactor.redactMenuText(entry.axTitle, includeRaw: includeRawMenuTitles),
+                axDescription: DiagnosticPrivacyRedactor.redactMenuText(entry.axDescription, includeRaw: includeRawMenuTitles),
+                axIdentifier: DiagnosticPrivacyRedactor.redactMenuText(entry.axIdentifier, includeRaw: includeRawMenuTitles),
+                compatRequiresAssertionSuspension: entry.compatRequiresAssertionSuspension,
+                compatPrefersPhysicalHIDClick: entry.compatPrefersPhysicalHIDClick,
+                compatIsMultiSlotStatusApp: entry.compatIsMultiSlotStatusApp,
+                compatShouldAvoidAutoYieldInOverflow: entry.compatShouldAvoidAutoYieldInOverflow
+            )
+        }
+        let sanitizedSettings = DiagnosticPrivacyRedactor.sanitizedSettings(
+            appState.settings,
+            includeRawMenuTitles: includeRawMenuTitles
+        )
         let trackedSummary = appState.hasControlCenterPlistAccess
             ? appState.controlCenterVisibilityService.readTrackedApplicationsDiagnosticSummary()
             : nil
 
         return DiagnosticSnapshotPayload(
+            includeRawMenuTitles: includeRawMenuTitles,
             bundleFolderName: bundleFolderName,
             deviceEnv: deviceEnv,
             runtimeState: runtimeState,
@@ -378,15 +410,19 @@ enum DiagnosticService {
                 from: payload.appSupportDirectoryURL.appendingPathComponent("compatibilityVisibilityJournal.json"),
                 to: persistenceDir.appendingPathComponent("compatibilityVisibilityJournal.json")
             )
-            copyRedactedTextIfExists(
+            copyRedactedTopologyIfExists(
                 from: payload.appSupportDirectoryURL.appendingPathComponent("knownItemsTopology.v1.json"),
-                to: persistenceDir.appendingPathComponent("knownItemsTopology.v1.json")
+                to: persistenceDir.appendingPathComponent("knownItemsTopology.v1.json"),
+                includeRawMenuTitles: payload.includeRawMenuTitles
             )
-            copyRedactedTextIfExists(
-                from: payload.appSupportDirectoryURL
-                    .appendingPathComponent("IconCache", isDirectory: true)
-                    .appendingPathComponent("index.v10.json"),
-                to: persistenceDir.appendingPathComponent("icon-cache-index.json")
+            let iconCacheDir = payload.appSupportDirectoryURL.appendingPathComponent("IconCache", isDirectory: true)
+            let v11Index = iconCacheDir.appendingPathComponent("index.v11.json")
+            let v10Index = iconCacheDir.appendingPathComponent("index.v10.json")
+            let chosenIndex = fm.fileExists(atPath: v11Index.path) ? v11Index : v10Index
+            copyRedactedIconCacheIndexIfExists(
+                from: chosenIndex,
+                to: persistenceDir.appendingPathComponent("icon-cache-index.json"),
+                includeRawMenuTitles: payload.includeRawMenuTitles
             )
             if let trackedSummary = payload.trackedAppsSummary {
                 try writeJSON(
@@ -549,7 +585,7 @@ enum DiagnosticService {
     // MARK: - WindowServer & AX Raw Dumps
 
     @MainActor
-    private static func collectRawMenuBarWindows() -> (rows: [DiagnosticRawMenuBarWindow], cgsCount: Int?) {
+    private static func collectRawMenuBarWindows(includeRawMenuTitles: Bool) -> (rows: [DiagnosticRawMenuBarWindow], cgsCount: Int?) {
         let cgsIDs = WindowServerBridge.fetchMenuBarWindowIDs()
         let cgsSet = Set(cgsIDs ?? [])
         let infoList = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
@@ -594,7 +630,7 @@ enum DiagnosticService {
                     ownerPID: ownerPID,
                     ownerName: ownerName,
                     bundleID: bundleID,
-                    redactedWindowName: DiagnosticPrivacyRedactor.redactPaths(in: windowName),
+                    redactedWindowName: DiagnosticPrivacyRedactor.redactMenuText(windowName, includeRaw: includeRawMenuTitles),
                     layer: layer,
                     bounds: CodableRect(rect),
                     alpha: alpha,
@@ -615,7 +651,8 @@ enum DiagnosticService {
     @MainActor
     private static func collectRawAXExtras(
         from catalogItems: [MenuBarItemSnapshot],
-        rawWindows: [DiagnosticRawMenuBarWindow]
+        rawWindows: [DiagnosticRawMenuBarWindow],
+        includeRawMenuTitles: Bool
     ) -> (entries: [DiagnosticAXProcessExtras], note: String) {
         guard AXIsProcessTrusted() else {
             return ([], "Skipped: Accessibility permission not granted (no prompt triggered).")
@@ -684,9 +721,9 @@ enum DiagnosticService {
                 let role = copyAXString(child, attr: kAXRoleAttribute)
                 let subrole = copyAXString(child, attr: kAXSubroleAttribute)
                 let identifier = copyAXString(child, attr: kAXIdentifierAttribute)
-                let title = DiagnosticPrivacyRedactor.redactPaths(in: copyAXString(child, attr: kAXTitleAttribute))
-                let desc = DiagnosticPrivacyRedactor.redactPaths(in: copyAXString(child, attr: kAXDescriptionAttribute))
-                let help = DiagnosticPrivacyRedactor.redactPaths(in: copyAXString(child, attr: kAXHelpAttribute))
+                let title = DiagnosticPrivacyRedactor.redactMenuText(copyAXString(child, attr: kAXTitleAttribute), includeRaw: includeRawMenuTitles)
+                let desc = DiagnosticPrivacyRedactor.redactMenuText(copyAXString(child, attr: kAXDescriptionAttribute), includeRaw: includeRawMenuTitles)
+                let help = DiagnosticPrivacyRedactor.redactMenuText(copyAXString(child, attr: kAXHelpAttribute), includeRaw: includeRawMenuTitles)
                 let frame = copyAXFrame(child)
                 let enabled = copyAXBool(child, attr: kAXEnabledAttribute)
                 childRows.append(
@@ -951,6 +988,94 @@ enum DiagnosticService {
         }
         let redacted = DiagnosticPrivacyRedactor.redactPaths(in: text)
         try? redacted.write(to: destination, atomically: true, encoding: .utf8)
+    }
+
+    private static func copyRedactedTopologyIfExists(
+        from source: URL,
+        to destination: URL,
+        includeRawMenuTitles: Bool
+    ) {
+        guard FileManager.default.fileExists(atPath: source.path),
+              let data = try? Data(contentsOf: source) else {
+            return
+        }
+        if includeRawMenuTitles {
+            copyRedactedTextIfExists(from: source, to: destination)
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode([String: [PersistedStatusItemTemplate]].self, from: data) else {
+            return
+        }
+        var redacted: [String: [PersistedStatusItemTemplate]] = [:]
+        for (bundleKey, templates) in decoded {
+            redacted[DiagnosticPrivacyRedactor.redactPaths(in: bundleKey)] = templates.map { tpl in
+                PersistedStatusItemTemplate(
+                    key: MenuBarItemKey(
+                        bundleIdentifier: tpl.key.bundleIdentifier,
+                        itemTitle: DiagnosticPrivacyRedactor.redactMenuText(tpl.key.itemTitle, includeRaw: false),
+                        axIdentifier: DiagnosticPrivacyRedactor.redactMenuText(tpl.key.axIdentifier, includeRaw: false)
+                    ),
+                    displayName: DiagnosticPrivacyRedactor.redactMenuText(tpl.displayName, includeRaw: false),
+                    ownerName: tpl.ownerName,
+                    bundleIdentifier: tpl.bundleIdentifier,
+                    isMovable: tpl.isMovable
+                )
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let outData = try? encoder.encode(redacted) {
+            try? outData.write(to: destination, options: .atomic)
+        }
+    }
+
+    private static func copyRedactedIconCacheIndexIfExists(
+        from source: URL,
+        to destination: URL,
+        includeRawMenuTitles: Bool
+    ) {
+        guard FileManager.default.fileExists(atPath: source.path),
+              let data = try? Data(contentsOf: source) else {
+            return
+        }
+        if includeRawMenuTitles {
+            copyRedactedTextIfExists(from: source, to: destination)
+            return
+        }
+        guard let rawObj = try? JSONSerialization.jsonObject(with: data) else {
+            return
+        }
+        func sanitizeJSON(_ obj: Any) -> Any {
+            if let dict = obj as? [String: Any] {
+                var out: [String: Any] = [:]
+                for (k, v) in dict {
+                    let newKey = k.contains("::")
+                        ? DiagnosticPrivacyRedactor.redactCanonicalID(k, includeRaw: false)
+                        : k
+                    let lowerK = k.lowercased()
+                    if let str = v as? String {
+                        if lowerK == "canonicalid" || str.contains("::") {
+                            out[newKey] = DiagnosticPrivacyRedactor.redactCanonicalID(str, includeRaw: false)
+                        } else if lowerK == "displayname" || lowerK == "title" || lowerK == "axtitle" || lowerK == "axdescription" || lowerK == "itemtitle" {
+                            out[newKey] = DiagnosticPrivacyRedactor.redactMenuText(str, includeRaw: false)
+                        } else {
+                            out[newKey] = DiagnosticPrivacyRedactor.redactPaths(in: str)
+                        }
+                    } else {
+                        out[newKey] = sanitizeJSON(v)
+                    }
+                }
+                return out
+            }
+            if let arr = obj as? [Any] {
+                return arr.map(sanitizeJSON)
+            }
+            return obj
+        }
+        let sanitized = sanitizeJSON(rawObj)
+        if let outData = try? JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys]) {
+            try? outData.write(to: destination, options: .atomic)
+        }
     }
 
     private static func copyAXString(_ element: AXUIElement, attr: String) -> String {

@@ -712,6 +712,67 @@ public struct L10n: Sendable, Equatable {
     public var urlActionDumpCatalog: String {
         pick("导出状态栏项目快照", "メニューバー一覧スナップショットの書き出し", "Export menu bar catalog snapshot")
     }
+    public var urlActionDiagnosticsStart: String {
+        pick("开启诊断抓包记录", "診断トレース記録の開始", "Start diagnostic trace capture")
+    }
+    public var urlActionDiagnosticsStop: String {
+        pick("停止诊断抓包记录", "診断トレース記録の停止", "Stop diagnostic trace capture")
+    }
+    public var urlActionDiagnosticsExport: String {
+        pick("导出诊断抓包 (.zip)", "診断パック (.zip) の書き出し", "Export diagnostic bundle (.zip)")
+    }
+    public var urlActionToggleOrganize: String {
+        pick("切换全展开整理模式", "全展開整理モードの切替", "Toggle full organize mode")
+    }
+    public var urlActionSwitchProfile: String {
+        pick("切换配置预设", "プロファイルの切替", "Switch profile")
+    }
+    public var inputSourceDisplayName: String {
+        pick("输入法", "入力ソース", "Input Source")
+    }
+    public var diagIncludeRawTitlesToggle: String {
+        pick("导出时包含原始菜单栏文字与标题（默认脱敏为哈希）", "書き出し時にメニューバー項目の原文を含める（既定はハッシュ化）", "Include raw menu bar titles in export (hashed by default)")
+    }
+    public var confirmActionBtn: String {
+        pick("确认", "実行", "Confirm")
+    }
+    public var confirmSmartOrganizeTitle: String {
+        pick("确认执行智能推荐整理？", "スマート整理を実行しますか？", "Run Smart Auto-Organize?")
+    }
+    public var confirmSmartOrganizeMessage: String {
+        pick(
+            "此操作将按内置规则重新分配当前预设的所有菜单栏图标分区；执行前会自动保存一份历史快照供随时回滚。",
+            "内蔵ルールに従って現在のプロファイルの配置を再割り当てします。実行前に復元用スナップショットを自動保存します。",
+            "This reassigns item sections in the active profile using built-in rules. A rollback snapshot will be saved automatically before applying."
+        )
+    }
+    public var confirmDeleteProfileTitle: String {
+        pick("确认删除此配置预设？", "このプロファイルを削除しますか？", "Delete this profile?")
+    }
+    public func confirmDeleteProfileMessage(_ name: String) -> String {
+        pick(
+            "删除「\(name)」前会自动保存一份历史快照，且引用该预设的自动化触发器将一并移除。",
+            "「\(name)」を削除する前にスナップショットを保存し、このプロファイルを参照するトリガーも削除されます。",
+            "A rollback snapshot will be saved before deleting \"\(name)\". Automation triggers targeting this profile will also be removed."
+        )
+    }
+    public var confirmQuitAppTitle: String {
+        pick("确认退出此应用？", "このアプリを終了しますか？", "Quit this application?")
+    }
+    public func confirmQuitAppMessage(_ appName: String) -> String {
+        pick(
+            "将向「\(appName)」发送正常退出请求；如有未保存文档，请先确认。",
+            "「\(appName)」に終了リクエストを送信します。未保存の内容がないかご確認ください。",
+            "A normal quit request will be sent to \"\(appName)\". Make sure any unsaved work is saved."
+        )
+    }
+    public func confirmReleasePortTitle(_ port: Int, _ processName: String, _ pid: Int32) -> String {
+        pick(
+            "确认释放端口 \(port)（\(processName)，PID \(pid)）？",
+            "ポート \(port)（\(processName)、PID \(pid)）を解放しますか？",
+            "Release port \(port) (\(processName), PID \(pid))?"
+        )
+    }
     public var hotkeyRegisterFailed: String {
         pick("部分全局快捷键注册失败", "一部のショートカットを登録できませんでした", "Some shortcuts could not be registered")
     }

@@ -281,7 +281,7 @@ final class CommandBarController {
                         }
                     case 12: // ⌘Q -> Quit app owning the menu bar item
                         if case .menuItem(let item) = selected, !item.isSystemItem {
-                            appState.quitMenuBarApp(pid: item.pid)
+                            appState.confirmAndQuitMenuBarApp(pid: item.pid, appName: item.ownerName)
                             return nil
                         }
                     default:
@@ -314,6 +314,7 @@ final class CommandBarController {
             appState.executeSubMenuNode(node)
         case .itemGroup(let group):
             appState.pendingFloatingBarGroupFilterID = group.id
+            appState.isFloatingBarOpenedByShowForUpdates = false
             appState.isFloatingBarVisible = true
             appState.onRequestShowFloatingBar?()
         case .quickAction(let id, _, _, _):
@@ -323,7 +324,7 @@ final class CommandBarController {
             case "toggleFocus":
                 appState.toggleFocusMode()
             case "organizeAll":
-                appState.applySmartOrganization()
+                appState.confirmAndApplySmartOrganization()
             case "recapture":
                 Task { await appState.recaptureAllMenuBarGlyphs() }
             case "openSettings":

@@ -1444,9 +1444,10 @@ struct DouhuaBarCoreTests {
         #expect(mutated.matchedHiddenBundleIDs == Set(["com.tencent.qq", "com.google.geminimacos.launcher", "com.example.adhoc", "org.example.alreadydisabled"]))
         #expect(mutated.unmatchedHiddenBundleIDs == Set(["com.nonexistent.tray"]))
 
-        // Crash-safe restore target for any item managed/concealed by Douhua Bar is always `true`.
+        // Crash-safe restore target for any item actually concealed by Douhua Bar (`true -> false`) is `true`.
+        // Items already disabled in System Settings (`isAllowed == false` with empty journal) must NOT be journaled.
         #expect(mutated.updatedJournal["com.tencent.qq"] == true)
-        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == true)
+        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == nil)
 
         // Verify unhidden & protected entries were untouched, and custom keys survived
         #expect((decodedUpdated[0]["isAllowed"] as? Bool) == false)
@@ -1471,7 +1472,7 @@ struct DouhuaBarCoreTests {
         #expect((decodedPartial[0]["isAllowed"] as? Bool) == false) // still hidden
         #expect((decodedPartial[1]["isAllowed"] as? Bool) == true)  // Gemini restored
         #expect((decodedPartial[2]["isAllowed"] as? Bool) == true)  // adhoc-tray restored
-        #expect((decodedPartial[4]["isAllowed"] as? Bool) == true)  // AlreadyDisabled healed to true per crash-safe journal!
+        #expect((decodedPartial[4]["isAllowed"] as? Bool) == false) // AlreadyDisabled preserved as user disabled it!
         #expect(partial.updatedJournal == ["com.tencent.qq": true])
 
         // 3. Full restore clears journal completely
@@ -2199,7 +2200,8 @@ struct DouhuaBarCoreTests {
         #expect((decoded[5]["isAllowed"] as? Bool) == true)
         #expect(result.updatedJournal.isEmpty)
 
-        // 2. Concealing an item that starts as `isAllowed = false` on disk MUST STILL record `true` in journal:
+        // 2. Concealing an item that starts as `isAllowed = false` on disk with NO journal leaves it unmanaged,
+        // while concealing an allowed item (`com.example.adhoc`) records `true` in journal:
         let hideResult = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
@@ -2218,11 +2220,12 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        #expect(hideResult.updatedJournal["com.openai.codex"] == true)
+        #expect(hideResult.updatedJournal["com.openai.codex"] == nil)
         #expect(hideResult.updatedJournal["/applications/adhochelper.app/contents/macos/adhochelper"] == true)
 
-        // 3. Always-shown apps stuck at `isAllowed == false` with an EMPTY journal MUST self-heal to `true`:
-        let healAlwaysShown = try #require(
+        // 3. Always-shown third-party apps stuck at `isAllowed == false` with an EMPTY journal are preserved
+        // as user-disabled in System Settings, while protected `com.apple.Terminal` still self-heals to `true`:
+        let preserveAlwaysShown = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
                     ["bundle": ["_0": "com.bjango.istatmenus.status"]],
@@ -2242,11 +2245,30 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        let decodedHealed = try #require(healAlwaysShown.updatedValue as? [[String: Any]])
-        #expect((decodedHealed[1]["isAllowed"] as? Bool) == true)
-        #expect((decodedHealed[3]["isAllowed"] as? Bool) == true)
-        #expect((decodedHealed[5]["isAllowed"] as? Bool) == true)
-        #expect(healAlwaysShown.updatedJournal.isEmpty)
+        let decodedPreserved = try #require(preserveAlwaysShown.updatedValue as? [[String: Any]])
+        #expect((decodedPreserved[1]["isAllowed"] as? Bool) == false)
+        #expect((decodedPreserved[3]["isAllowed"] as? Bool) == false)
+        #expect((decodedPreserved[5]["isAllowed"] as? Bool) == true)
+        #expect(preserveAlwaysShown.updatedJournal.isEmpty)
+
+        // Explicit `forceAllowBundles` (e.g. manual Reset or moving to Shown) turns them back on:
+        let forceAllowed = try #require(
+            TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
+                rawTrackedApplications: decodedPreserved,
+                desiredHiddenBundles: [],
+                protectedBundles: ["com.douhuabar.app"],
+                runningAppPathsByBundleLower: [:],
+                runningAppExecutablePathsByBundleLower: [:],
+                alwaysShownBundles: [],
+                forceAllowBundles: ["com.bjango.istatmenus.status", "com.metacubex.ClashX.meta"],
+                preserveJournalKeysForRestored: false,
+                existingJournal: [:]
+            )
+        )
+        let decodedForced = try #require(forceAllowed.updatedValue as? [[String: Any]])
+        #expect((decodedForced[1]["isAllowed"] as? Bool) == true)
+        #expect((decodedForced[3]["isAllowed"] as? Bool) == true)
+        #expect(forceAllowed.updatedJournal.isEmpty)
     }
 
     @Test func barProfileCustomItemOrderSortingAndLegacyDecode() throws {
@@ -2940,5 +2962,183 @@ struct DouhuaBarCoreTests {
         let ja = L10n(language: .ja)
         #expect(ja.cancelBtn == "キャンセル")
         #expect(ja.urlConfirmTitle(ja.urlActionReset).contains("メニューバーのリセット"))
+    }
+
+    @Test func diagnosticPrivacyRedactorHashesMenuTitlesByDefaultAndAllowsExplicitRawOptIn() throws {
+        let secretTitle = "Private Meeting - user@example.com"
+        let homePath = "/Users/alice"
+        let redactedText = DiagnosticPrivacyRedactor.redactMenuText(
+            secretTitle,
+            includeRaw: false,
+            homePath: homePath,
+            userName: "alice"
+        )
+        #expect(!redactedText.contains("Private Meeting"))
+        #expect(!redactedText.contains("user@example.com"))
+        #expect(redactedText.hasPrefix("<redacted len="))
+        #expect(redactedText.contains("hash="))
+
+        let rawOptIn = DiagnosticPrivacyRedactor.redactMenuText(
+            "Track at /Users/alice/Music/song.mp3",
+            includeRaw: true,
+            homePath: homePath,
+            userName: "alice"
+        )
+        #expect(rawOptIn == "Track at ~/Music/song.mp3")
+
+        let secretCID = "com.example.player::Now Playing - Secret Track"
+        let redactedCID = DiagnosticPrivacyRedactor.redactCanonicalID(
+            secretCID,
+            includeRaw: false,
+            homePath: homePath,
+            userName: "alice"
+        )
+        #expect(redactedCID.hasPrefix("com.example.player::hash:"))
+        #expect(!redactedCID.contains("Secret Track"))
+
+        var settings = DouhuaBarSettings.defaultSettings(language: .en)
+        settings.toppingCustomSoundPath = "/Users/alice/Sounds/ping.wav"
+        settings.profiles[0].itemSections[secretCID] = .hidden
+        settings.profiles[0].itemOrder = [secretCID]
+        settings.profiles[0].groups = [BarItemGroup(name: "Secret Work", canonicalIDs: [secretCID])]
+        settings.showForUpdates.watchedCanonicalIDs = [secretCID]
+        settings.itemClickCounts = [secretCID: 7]
+
+        let sanitized = DiagnosticPrivacyRedactor.sanitizedSettings(
+            settings,
+            includeRawMenuTitles: false,
+            homePath: homePath,
+            userName: "alice"
+        )
+        #expect(sanitized.toppingCustomSoundPath == "~/Sounds/ping.wav")
+        #expect(sanitized.profiles[0].itemSections[secretCID] == nil)
+        #expect(sanitized.profiles[0].itemSections[redactedCID] == .hidden)
+        #expect(sanitized.profiles[0].itemOrder == [redactedCID])
+        #expect(sanitized.profiles[0].groups[0].name.hasPrefix("<redacted len="))
+        #expect(sanitized.profiles[0].groups[0].canonicalIDs == [redactedCID])
+        #expect(sanitized.showForUpdates.watchedCanonicalIDs == [redactedCID])
+        #expect(sanitized.itemClickCounts[redactedCID] == 7)
+
+        let rawSettings = DiagnosticPrivacyRedactor.sanitizedSettings(
+            settings,
+            includeRawMenuTitles: true,
+            homePath: homePath,
+            userName: "alice"
+        )
+        #expect(rawSettings.toppingCustomSoundPath == "~/Sounds/ping.wav")
+        #expect(rawSettings.profiles[0].itemSections[secretCID] == .hidden)
+    }
+
+    @Test func settingsDecodingClampsExtremeNumericValuesAndCapsSpacers() throws {
+        let json = """
+        {
+          "activeProfileId": "11111111-1111-1111-1111-111111111111",
+          "profiles": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "name": "\(String(repeating: "A", count: 120))",
+              "autoCollapseDelay": 99999.0
+            }
+          ],
+          "customMainIconText": "123456789012",
+          "floatingBarCornerRadius": -50.0,
+          "floatingBarIconSize": 999.0,
+          "hoverTriggerDelayMs": 5,
+          "toppingSoundVolume": 9.5,
+          "menuBarStyling": {
+            "isEnabled": true,
+            "style": "separatePills",
+            "tintHex": "#000000",
+            "opacity": 4.2,
+            "cornerRadius": 100.0,
+            "showBorderHighlight": true
+          },
+          "showForUpdates": {
+            "isEnabled": true,
+            "revealSeconds": 0.1,
+            "watchedCanonicalIDs": []
+          },
+          "spacers": [
+            {"id":"00000000-0000-0000-0000-000000000001","isEnabled":true,"style":"blank","width":1,"customText":"abcdefghij"},
+            {"id":"00000000-0000-0000-0000-000000000002","isEnabled":true,"style":"blank","width":500,"customText":"ok"},
+            {"id":"00000000-0000-0000-0000-000000000003","isEnabled":true,"style":"blank","width":16,"customText":"x"},
+            {"id":"00000000-0000-0000-0000-000000000004","isEnabled":true,"style":"blank","width":16,"customText":"x"},
+            {"id":"00000000-0000-0000-0000-000000000005","isEnabled":true,"style":"blank","width":16,"customText":"x"},
+            {"id":"00000000-0000-0000-0000-000000000006","isEnabled":true,"style":"blank","width":16,"customText":"x"}
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(DouhuaBarSettings.self, from: Data(json.utf8))
+        #expect(decoded.profiles[0].name.count == 64)
+        #expect(decoded.profiles[0].autoCollapseDelay == 120.0)
+        #expect(decoded.customMainIconText.count == 8)
+        #expect(decoded.floatingBarCornerRadius == 8.0)
+        #expect(decoded.floatingBarIconSize == 42.0)
+        #expect(decoded.hoverTriggerDelayMs == 100)
+        #expect(decoded.toppingSoundVolume == 1.0)
+        #expect(decoded.menuBarStyling.opacity == 0.75)
+        #expect(decoded.menuBarStyling.cornerRadius == 16.0)
+        #expect(decoded.showForUpdates.revealSeconds == 2.0)
+        #expect(decoded.spacers.count == 5)
+        #expect(decoded.spacers[0].width == 8.0)
+        #expect(decoded.spacers[0].customText.count == 8)
+        #expect(decoded.spacers[1].width == 80.0)
+    }
+
+    @Test func nativeOverflowPlannerSupportsNegativeXLeftMonitorItems() {
+        let leftItemA = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.example.leftA", itemTitle: "Left A"),
+            displayName: "Left A",
+            ownerName: "Left A",
+            bundleIdentifier: "com.example.leftA",
+            pid: 101,
+            windowID: 1,
+            bounds: CodableRect(x: -420, y: 0, width: 28, height: 24),
+            section: .alwaysShown,
+            isOffscreen: false
+        )
+        let leftItemB = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.example.leftB", itemTitle: "Left B"),
+            displayName: "Left B",
+            ownerName: "Left B",
+            bundleIdentifier: "com.example.leftB",
+            pid: 102,
+            windowID: 2,
+            bounds: CodableRect(x: -360, y: 0, width: 28, height: 24),
+            section: .alwaysShown,
+            isOffscreen: false
+        )
+        let overflowed = NativeOverflowPlanner.computeAutomaticOverflowBundles(
+            visibleItems: [leftItemA, leftItemB],
+            allItems: [leftItemA, leftItemB],
+            sawSystemOverflowIndicator: true,
+            leftBarrierX: -430,
+            screenMaxX: 0,
+            existingOverflowBundles: [],
+            protectedBundleIDs: []
+        )
+        #expect(overflowed.contains("com.example.leftA"))
+
+        let yieldTarget = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.example.target", itemTitle: "Target"),
+            displayName: "Target",
+            ownerName: "Target",
+            bundleIdentifier: "com.example.target",
+            pid: 103,
+            windowID: 3,
+            bounds: CodableRect(x: -200, y: 0, width: 32, height: 24),
+            section: .hidden,
+            isOffscreen: true
+        )
+        let yields = NativeOverflowPlanner.computeActivationYieldBundles(
+            visibleItems: [leftItemA, leftItemB],
+            targetItem: yieldTarget,
+            sawSystemOverflowIndicator: true,
+            leftBarrierX: -430,
+            screenMaxX: 0,
+            protectedBundleIDs: [],
+            ownBundleID: "com.douhuabar.app"
+        )
+        #expect(yields.contains("com.example.leftA"))
     }
 }

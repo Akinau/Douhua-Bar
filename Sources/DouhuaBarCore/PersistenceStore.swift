@@ -34,13 +34,28 @@ public final class PersistenceStore: Sendable {
         loadWithRecovery().settings
     }
 
+    private static func tightenPermissions(dir: URL? = nil, file: URL? = nil) {
+        let fm = FileManager.default
+        if let dir {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        if let file {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+    }
+
     public func save(_ settings: DouhuaBarSettings) throws {
         let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         try data.write(to: fileURL, options: .atomic)
+        Self.tightenPermissions(dir: dir, file: fileURL)
         if settings.dotfilesSyncEnabled {
             try? syncDotfiles(settings)
         }
@@ -71,11 +86,16 @@ public final class PersistenceStore: Sendable {
     public func saveKnownTopology(_ topology: [String: [PersistedStatusItemTemplate]]) {
         let sanitized = Self.sanitizeTopology(topology)
         let dir = knownTopologyURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         if let data = try? encoder.encode(sanitized) {
             try? data.write(to: knownTopologyURL, options: .atomic)
+            Self.tightenPermissions(dir: dir, file: knownTopologyURL)
         }
     }
 
@@ -111,18 +131,28 @@ public final class PersistenceStore: Sendable {
 
     public func syncDotfiles(_ settings: DouhuaBarSettings) throws {
         let dir = dotfilesURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         try data.write(to: dotfilesURL, options: .atomic)
+        Self.tightenPermissions(dir: dir, file: dotfilesURL)
     }
 
     /// Saves a rolling snapshot (up to 15 retained) for one-click rollback.
     @discardableResult
     public func saveRollingSnapshot(_ settings: DouhuaBarSettings) throws -> ConfigSnapshotMeta {
         let dir = snapshotsDirectoryURL
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        Self.tightenPermissions(dir: dir)
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
         let stamp = fmt.string(from: Date()).replacingOccurrences(of: ":", with: "-")
@@ -314,6 +344,7 @@ public final class PersistenceStore: Sendable {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(bundle)
         try data.write(to: destinationURL, options: .atomic)
+        Self.tightenPermissions(file: destinationURL)
     }
 
     public func importSettings(from sourceURL: URL) throws -> DouhuaBarSettings {

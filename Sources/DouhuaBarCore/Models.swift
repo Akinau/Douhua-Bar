@@ -725,6 +725,11 @@ public struct AutomationTrigger: Codable, Identifiable, Equatable, Hashable, Sen
     }
 }
 
+private func clampFinite(_ value: Double, default defaultValue: Double, to range: ClosedRange<Double>) -> Double {
+    guard value.isFinite else { return defaultValue }
+    return min(max(value, range.lowerBound), range.upperBound)
+}
+
 public struct BarProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var id: UUID
     public var name: String
@@ -763,13 +768,15 @@ public struct BarProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Profile"
+        let rawName = try c.decodeIfPresent(String.self, forKey: .name) ?? "Profile"
+        self.name = String(rawName.prefix(64))
         self.iconName = try c.decodeIfPresent(String.self, forKey: .iconName) ?? "sparkles.rectangle.stack"
         self.itemSections = try c.decodeIfPresent([String: MenuBarSection].self, forKey: .itemSections) ?? [:]
         self.itemOrder = try c.decodeIfPresent([String].self, forKey: .itemOrder) ?? []
         self.groups = try c.decodeIfPresent([BarItemGroup].self, forKey: .groups) ?? []
         self.autoCollapseEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoCollapseEnabled) ?? true
-        self.autoCollapseDelay = try c.decodeIfPresent(Double.self, forKey: .autoCollapseDelay) ?? 10.0
+        let rawDelay = try c.decodeIfPresent(Double.self, forKey: .autoCollapseDelay) ?? 10.0
+        self.autoCollapseDelay = clampFinite(rawDelay, default: 10.0, to: Self.autoCollapseDelayRange)
         self.preferFloatingBar = try c.decodeIfPresent(Bool.self, forKey: .preferFloatingBar) ?? true
     }
 
@@ -1038,22 +1045,34 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.activeProfileId = profiles.contains(where: { $0.id == activeID })
             ? activeID
             : profiles[0].id
-        self.spacers = try c.decodeIfPresent([SpacerItemConfig].self, forKey: .spacers) ?? []
+        let rawSpacers = try c.decodeIfPresent([SpacerItemConfig].self, forKey: .spacers) ?? []
+        self.spacers = rawSpacers.prefix(5).map { spacer in
+            var s = spacer
+            s.width = clampFinite(s.width, default: 18, to: 8...80)
+            s.customText = String(s.customText.prefix(8))
+            return s
+        }
         self.triggers = try c.decodeIfPresent([AutomationTrigger].self, forKey: .triggers) ?? []
         self.mainIconStyle = try c.decodeIfPresent(MainIconStyle.self, forKey: .mainIconStyle) ?? .ellipsis
-        self.customMainIconText = try c.decodeIfPresent(String.self, forKey: .customMainIconText) ?? "豆"
+        self.customMainIconText = String((try c.decodeIfPresent(String.self, forKey: .customMainIconText) ?? "豆").prefix(8))
         self.hideMainStatusIcon = try c.decodeIfPresent(Bool.self, forKey: .hideMainStatusIcon) ?? false
         self.primaryClickAction = try c.decodeIfPresent(PrimaryClickAction.self, forKey: .primaryClickAction) ?? .floatingBar
         self.floatingBarTheme = try c.decodeIfPresent(FloatingBarTheme.self, forKey: .floatingBarTheme) ?? .liquidGlassRegular
         self.floatingBarTintHex = try c.decodeIfPresent(String.self, forKey: .floatingBarTintHex) ?? "#3B82F6"
-        self.floatingBarCornerRadius = try c.decodeIfPresent(Double.self, forKey: .floatingBarCornerRadius) ?? 20
-        self.floatingBarIconSize = try c.decodeIfPresent(Double.self, forKey: .floatingBarIconSize) ?? 28
-        self.menuBarStyling = try c.decodeIfPresent(MenuBarStylingConfig.self, forKey: .menuBarStyling) ?? MenuBarStylingConfig()
-        self.showForUpdates = try c.decodeIfPresent(ShowForUpdatesConfig.self, forKey: .showForUpdates) ?? ShowForUpdatesConfig()
+        self.floatingBarCornerRadius = clampFinite(try c.decodeIfPresent(Double.self, forKey: .floatingBarCornerRadius) ?? 20, default: 20, to: 8...26)
+        self.floatingBarIconSize = clampFinite(try c.decodeIfPresent(Double.self, forKey: .floatingBarIconSize) ?? 28, default: 28, to: 20...42)
+        var decodedStyling = try c.decodeIfPresent(MenuBarStylingConfig.self, forKey: .menuBarStyling) ?? MenuBarStylingConfig()
+        decodedStyling.opacity = clampFinite(decodedStyling.opacity, default: 0.28, to: 0.08...0.75)
+        decodedStyling.cornerRadius = clampFinite(decodedStyling.cornerRadius, default: 10, to: 4...16)
+        self.menuBarStyling = decodedStyling
+        var decodedUpdates = try c.decodeIfPresent(ShowForUpdatesConfig.self, forKey: .showForUpdates) ?? ShowForUpdatesConfig()
+        decodedUpdates.revealSeconds = clampFinite(decodedUpdates.revealSeconds, default: 6.0, to: 2...60)
+        self.showForUpdates = decodedUpdates
         self.enableOverflowProtection = try c.decodeIfPresent(Bool.self, forKey: .enableOverflowProtection) ?? true
         self.enableScreenCaptureSnapshots = try c.decodeIfPresent(Bool.self, forKey: .enableScreenCaptureSnapshots) ?? true
         self.enableHoverTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableHoverTrigger) ?? false
-        self.hoverTriggerDelayMs = try c.decodeIfPresent(Int.self, forKey: .hoverTriggerDelayMs) ?? 250
+        let rawHoverDelay = try c.decodeIfPresent(Int.self, forKey: .hoverTriggerDelayMs) ?? 250
+        self.hoverTriggerDelayMs = min(max(rawHoverDelay, 100), 2000)
         self.enableScrollTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableScrollTrigger) ?? true
         self.startCollapsedOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .startCollapsedOnLaunch) ?? true
         self.commandBarHotkey = try c.decodeIfPresent(ShortcutKeyCombo.self, forKey: .commandBarHotkey) ?? .defaultCommandBar
@@ -1068,7 +1087,7 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.toppingSoundMode = try c.decodeIfPresent(ToppingSoundMode.self, forKey: .toppingSoundMode) ?? .system
         self.toppingSystemSoundName = try c.decodeIfPresent(String.self, forKey: .toppingSystemSoundName) ?? "Pop"
         self.toppingCustomSoundPath = try c.decodeIfPresent(String.self, forKey: .toppingCustomSoundPath) ?? ""
-        self.toppingSoundVolume = try c.decodeIfPresent(Double.self, forKey: .toppingSoundVolume) ?? 0.85
+        self.toppingSoundVolume = clampFinite(try c.decodeIfPresent(Double.self, forKey: .toppingSoundVolume) ?? 0.85, default: 0.85, to: 0.05...1.0)
         self.dotfilesSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .dotfilesSyncEnabled) ?? false
         let legacyUseNative = try c.decodeIfPresent(Bool.self, forKey: .useNativeMacOS27Hiding) ?? true
         let decodedEngine = try c.decodeIfPresent(MacOS27HidingEngine.self, forKey: .hidingEngine)
@@ -2034,7 +2053,7 @@ public enum NativeOverflowPlanner {
             return true
         })
 
-        let liveVisible = visibleItems.filter { !$0.isOffscreen && $0.bounds.x > 0 }
+        let liveVisible = visibleItems.filter { !$0.isOffscreen && $0.bounds.width > 1.5 }
         var widthByBundle: [String: Double] = [:]
         var minXByBundle: [String: Double] = [:]
         var rankByBundle: [String: Int] = [:]
@@ -2140,7 +2159,7 @@ public enum NativeOverflowPlanner {
         ownBundleID: String?,
         perItemSpacingEstimate: Double = 10.0
     ) -> Set<String> {
-        let liveVisible = visibleItems.filter { !$0.isOffscreen && $0.bounds.x > 0 }
+        let liveVisible = visibleItems.filter { !$0.isOffscreen && $0.bounds.width > 1.5 }
         let neededWidth = max(36.0, min(96.0, targetItem.bounds.width > 2 ? targetItem.bounds.width : 32.0)) + 20.0
 
         let remainingSpace: Double? = {

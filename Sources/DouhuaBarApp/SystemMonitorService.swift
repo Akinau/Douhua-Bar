@@ -519,7 +519,7 @@ final class SystemMonitorService {
     /// or the right status-item zone excluding Clock/ControlCenter when the main status icon is hidden.
     private func isPointNearHoverTarget(_ point: NSPoint) -> Bool {
         guard isPointInRightMenuBarArea(point) else { return false }
-        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, anchor.minX > 40 {
+        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, ScreenMenuBarBounds.isOnscreen(anchor) {
             return point.x >= anchor.minX - 4 && point.x <= anchor.maxX + 4
         }
         if hideMainStatusIcon,
@@ -535,7 +535,7 @@ final class SystemMonitorService {
     /// of the menu bar, preventing accidental reveals while scrolling near unrelated menu bar items.
     private func isPointNearScrollTarget(_ point: NSPoint) -> Bool {
         guard isPointInRightMenuBarArea(point) else { return false }
-        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, anchor.minX > 40 {
+        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, ScreenMenuBarBounds.isOnscreen(anchor) {
             return point.x >= anchor.minX - 18 && point.x <= anchor.maxX + 18
         }
         if hideMainStatusIcon,
@@ -607,7 +607,7 @@ final class SystemMonitorService {
         }
         return NSWorkspace.shared.runningApplications.contains {
             guard let bid = $0.bundleIdentifier else { return false }
-            return bid == "com.apple.screencaptureui" || bid == "com.apple.Keynote"
+            return bid == "com.apple.screencaptureui" || bid == "com.apple.iWork.Keynote" || bid == "com.apple.Keynote"
         }
     }
 }

@@ -39,6 +39,7 @@ final class ControlCenterVisibilityService {
 
     private var temporaryRevealLeases: [UUID: String] = [:]
     private var extraTemporaryRevealBundlesLower: Set<String> = []
+    private var pendingExplicitForceAllowLower: Set<String> = []
     private var globalSuspensionLeases: [UUID: String] = [:]
     private var visibilityJournal: [String: Bool] = [:]
     private var knownAppPathsByBundleLower: [String: String] = [:]
@@ -234,6 +235,13 @@ final class ControlCenterVisibilityService {
         lastAppliedAlwaysShownSet = []
     }
 
+    func enqueueExplicitForceAllow(bundleID: String) {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !lower.hasPrefix("com.apple.") else { return }
+        pendingExplicitForceAllowLower.insert(lower)
+        invalidateCachedHiddenState()
+    }
+
     func reconcile(
         desiredHiddenBundles: Set<String>,
         protectedBundles: Set<String>,
@@ -246,6 +254,7 @@ final class ControlCenterVisibilityService {
         let protectedLower = Set(protectedBundles.map { $0.lowercased() })
         extraTemporaryRevealBundlesLower = Set(extraTemporaryRevealBundles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let tempRevealedLower = Set(temporaryRevealLeases.values.map { $0.lowercased() }).union(extraTemporaryRevealBundlesLower)
+        let forceAllowLower = tempRevealedLower.union(pendingExplicitForceAllowLower)
 
         let effectiveHidden: Set<String>
         if !globalSuspensionLeases.isEmpty {
@@ -280,8 +289,9 @@ final class ControlCenterVisibilityService {
         let alwaysShownLower = Set(alwaysShownBundles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let accountedFor = activeConcealedBundleIDs.union(unmatchedHiddenBundleIDs)
         if lastErrorDescription == nil,
+           pendingExplicitForceAllowLower.isEmpty,
            lastAppliedHiddenSet == effectiveHidden,
-           lastAppliedForceAllowSet == tempRevealedLower,
+           lastAppliedForceAllowSet == forceAllowLower,
            lastAppliedProtectedSet == protectedLower,
            lastAppliedAlwaysShownSet == alwaysShownLower,
            effectiveHidden.isSubset(of: accountedFor),
@@ -295,7 +305,7 @@ final class ControlCenterVisibilityService {
             runningAppPathsByBundleLower: mergedAppPaths,
             runningAppExecutablePathsByBundleLower: mergedExecPaths,
             alwaysShownBundles: alwaysShownBundles,
-            forceAllowBundles: tempRevealedLower,
+            forceAllowBundles: forceAllowLower,
             preserveJournalKeysForRestored: preserveJournal
         )
 
@@ -303,6 +313,7 @@ final class ControlCenterVisibilityService {
             return
         }
 
+        pendingExplicitForceAllowLower.removeAll()
         if !applied.changedBundleIDs.isEmpty || applied.didSanitizeKeyElements {
             menuBarPrefs.requestTrailingPositionsNudgeForLiveVisibilityRefresh()
         }
@@ -336,9 +347,7 @@ final class ControlCenterVisibilityService {
         }
 
         let journalBundles = Set(visibilityJournal.keys.filter { !$0.hasPrefix("/") })
-        let forceAllow = Set(activeConcealedBundleIDs.map { $0.lowercased() })
-            .union(additionalLower)
-            .union(journalBundles)
+        let forceAllow = journalBundles.union(additionalLower)
         let mergedAppPaths = mergeKnownPaths(
             RunningAppCache.shared.appPathsByBundleLower,
             allowedKeys: forceAllow,
@@ -560,27 +569,51 @@ final class ControlCenterVisibilityService {
             let synced = CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
             if !synced {
                 // Fallback to direct file write only if CFPreferencesSynchronize reports failure.
-                if var fullPlist = initial.fullPlist {
-                    fullPlist[resolvedTrackedKey] = result.updatedValue
-                    if let serialized = try? PropertyListSerialization.data(
-                        fromPropertyList: fullPlist,
-                        format: resolvedPlistFormat,
-                        options: 0
-                    ) {
-                        do {
-                            try serialized.write(to: url, options: [.atomic])
-                        } catch {
-                            invalidateSessionURLOnIOError()
-                            lastErrorDescription = "Cannot write \(url.lastPathComponent) — please re-authorize \(allowedFileName)"
-                            DiagnosticRecorder.shared.record(
-                                .hiding,
-                                level: .error,
-                                "Control Center plist write failed",
-                                metadata: ["error": error.localizedDescription]
-                            )
-                            return nil
-                        }
-                    }
+                var fallbackPlist = initial.fullPlist
+                if fallbackPlist == nil,
+                   let data = try? Data(contentsOf: url),
+                   let parsed = try? PropertyListSerialization.propertyList(
+                       from: data,
+                       options: [],
+                       format: &resolvedPlistFormat
+                   ) as? [String: Any] {
+                    fallbackPlist = parsed
+                }
+                guard var fullPlist = fallbackPlist else {
+                    lastErrorDescription = "Cannot sync \(url.lastPathComponent)"
+                    DiagnosticRecorder.shared.record(
+                        .hiding,
+                        level: .error,
+                        "Control Center plist sync failed with no fallback dictionary"
+                    )
+                    return nil
+                }
+                fullPlist[resolvedTrackedKey] = result.updatedValue
+                guard let serialized = try? PropertyListSerialization.data(
+                    fromPropertyList: fullPlist,
+                    format: resolvedPlistFormat,
+                    options: 0
+                ) else {
+                    lastErrorDescription = "Cannot serialize \(url.lastPathComponent)"
+                    DiagnosticRecorder.shared.record(
+                        .hiding,
+                        level: .error,
+                        "Control Center plist serialization failed"
+                    )
+                    return nil
+                }
+                do {
+                    try serialized.write(to: url, options: [.atomic])
+                } catch {
+                    invalidateSessionURLOnIOError()
+                    lastErrorDescription = "Cannot write \(url.lastPathComponent) — please re-authorize \(allowedFileName)"
+                    DiagnosticRecorder.shared.record(
+                        .hiding,
+                        level: .error,
+                        "Control Center plist write failed",
+                        metadata: ["error": error.localizedDescription]
+                    )
+                    return nil
                 }
             }
 

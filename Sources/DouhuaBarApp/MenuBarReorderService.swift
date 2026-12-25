@@ -4,97 +4,6 @@ import CoreGraphics
 import DouhuaBarCore
 import Darwin
 
-private enum SkyLightMenuBarEventPoster {
-    typealias SetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
-    typealias PostToPidFn = @convention(c) (Int32, CGEvent) -> Int32
-
-    private static let symbols: (setWindowLocation: SetWindowLocationFn, postToPid: PostToPidFn)? = {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
-              let setLocPtr = dlsym(handle, "CGEventSetWindowLocation"),
-              let postPidPtr = dlsym(handle, "SLEventPostToPid") else {
-            return nil
-        }
-        return (
-            unsafeBitCast(setLocPtr, to: SetWindowLocationFn.self),
-            unsafeBitCast(postPidPtr, to: PostToPidFn.self)
-        )
-    }()
-
-    static func resolveMenuBarAgentTarget(containing point: CGPoint) -> (pid: Int32, windowID: UInt32, frame: CGRect)? {
-        guard let mbaPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first?.processIdentifier else {
-            return nil
-        }
-        let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        var best: (pid: Int32, windowID: UInt32, frame: CGRect)?
-        for w in wins {
-            guard let winPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  winPID == mbaPID,
-                  let winID = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  winID > 0,
-                  let bDict = w[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: bDict as CFDictionary),
-                  bounds.height > 0,
-                  bounds.height <= 120,
-                  bounds.contains(point) else {
-                continue
-            }
-            if let current = best {
-                if bounds.width > current.frame.width || (bounds.width == current.frame.width && bounds.height > current.frame.height) {
-                    best = (mbaPID, winID, bounds)
-                }
-            } else {
-                best = (mbaPID, winID, bounds)
-            }
-        }
-        return best
-    }
-
-    @MainActor
-    static func postClick(at point: CGPoint, clickKind: MenuBarClickKind, modifiers: CGEventFlags) async -> Bool {
-        guard let symbols,
-              let target = resolveMenuBarAgentTarget(containing: point),
-              let source = CGEventSource(stateID: .hidSystemState) else {
-            return false
-        }
-
-        let downType: CGEventType = (clickKind == .right) ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = (clickKind == .right) ? .rightMouseUp : .leftMouseUp
-        let button: CGMouseButton = (clickKind == .right) ? .right : .left
-        let buttonNumber: Int64 = (clickKind == .right) ? 1 : 0
-
-        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
-              let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) else {
-            return false
-        }
-
-        down.flags = modifiers
-        up.flags = modifiers
-        down.setIntegerValueField(.mouseEventClickState, value: 1)
-        up.setIntegerValueField(.mouseEventClickState, value: 1)
-        down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-        up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-        MenuBarReorderService.bindWindow(down, target.windowID)
-        MenuBarReorderService.bindWindow(up, target.windowID)
-
-        let localPoint = CGPoint(x: point.x - target.frame.origin.x, y: point.y - target.frame.origin.y)
-        symbols.setWindowLocation(down, localPoint)
-        symbols.setWindowLocation(up, localPoint)
-
-        let optionDown = modifiers.contains(.maskAlternate) ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: true) : nil
-        let optionUp = modifiers.contains(.maskAlternate) ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: false) : nil
-
-        optionDown?.post(tap: .cgSessionEventTap)
-        _ = symbols.postToPid(target.pid, down)
-        try? await Task.sleep(for: .milliseconds(26))
-        _ = symbols.postToPid(target.pid, up)
-        if let optionUp {
-            try? await Task.sleep(for: .milliseconds(80))
-            optionUp.post(tap: .cgSessionEventTap)
-        }
-        return true
-    }
-}
-
 enum ReorderOutcome: Equatable {
     case success
     case needsAccessibilityPermission
@@ -151,16 +60,20 @@ final class MenuBarReorderService {
                 let dummyProfile = BarProfile(name: "Temp", itemSections: [item.key.canonicalID: item.section])
                 var lastMatchedMidX: Double?
                 var stableCount = 0
+                let targetPIDs = Self.relatedProcessIDs(for: item)
                 for _ in 0..<18 {
+                    if Task.isCancelled { return false }
                     try? await Task.sleep(for: .milliseconds(45))
+                    if Task.isCancelled { return false }
                     let boundaries = separatorEngine.currentBoundaries()
                     let ownIDs = separatorEngine.ownStatusWindowNumbers()
-                    let refreshed = catalog.scanMenuBarItems(
+                    let refreshed = await catalog.scanMenuBarItems(
                         boundaries: boundaries,
                         ownWindowNumbers: ownIDs,
                         profile: dummyProfile,
                         ignoreDividerGeometryForSavedRules: true,
-                        defaultSectionForUnsaved: defaultNewItemSection
+                        defaultSectionForUnsaved: defaultNewItemSection,
+                        onlyPIDs: targetPIDs
                     )
                     if let match = bestLiveMatch(for: item, in: refreshed),
                        !match.isOffscreen,
@@ -186,34 +99,51 @@ final class MenuBarReorderService {
                 onTemporarilyRevealed(currentMode)
 
                 let dummyProfile = BarProfile(name: "Temp", itemSections: [item.key.canonicalID: item.section])
+                let targetPIDs = Self.relatedProcessIDs(for: item)
+                var lastMatchedMidX: Double?
+                var stableCount = 0
                 for step in 0..<11 {
+                    if Task.isCancelled { return false }
                     try? await Task.sleep(for: .milliseconds(45))
+                    if Task.isCancelled { return false }
 
                     if step == 5 && revealMode != .allExpandedForOrganizing {
                         revealMode = .allExpandedForOrganizing
                         separatorEngine.applyMode(revealMode)
                         try? await Task.sleep(for: .milliseconds(60))
+                        if Task.isCancelled { return false }
                     }
 
                     let boundaries = separatorEngine.currentBoundaries()
                     let ownIDs = separatorEngine.ownStatusWindowNumbers()
-                    let refreshed = catalog.scanMenuBarItems(
+                    let refreshed = await catalog.scanMenuBarItems(
                         boundaries: boundaries,
                         ownWindowNumbers: ownIDs,
                         profile: dummyProfile,
                         ignoreDividerGeometryForSavedRules: false,
-                        defaultSectionForUnsaved: defaultNewItemSection
+                        defaultSectionForUnsaved: defaultNewItemSection,
+                        onlyPIDs: targetPIDs
                     )
                     if let match = bestLiveMatch(for: item, in: refreshed),
                        !match.isOffscreen,
                        match.bounds.x >= notchFloorX,
                        match.bounds.width > 2 {
+                        if let prev = lastMatchedMidX, abs(prev - match.bounds.midX) <= 1.5 {
+                            stableCount += 1
+                        } else {
+                            stableCount = 0
+                        }
+                        lastMatchedMidX = match.bounds.midX
                         targetItem = match
-                        break
+                        if stableCount >= 1 {
+                            break
+                        }
                     }
                 }
             }
         }
+
+        guard !Task.isCancelled else { return false }
 
         let relatedPIDs = Self.relatedProcessIDs(for: targetItem)
         let wasAlreadyFrontmost = NSWorkspace.shared.frontmostApplication.map { relatedPIDs.contains($0.processIdentifier) } ?? false
@@ -243,66 +173,20 @@ final class MenuBarReorderService {
         let holdMs = AppCompatibilityRegistry.cursorHoldAfterClickUpMs(bundleID: targetItem.bundleIdentifier)
         let allowPIDFallback = !AppCompatibilityRegistry.skipPIDClickFallback(bundleID: targetItem.bundleIdentifier)
 
-        let shouldVerifyAndRetryAfterReveal = alreadyRevealedByCaller || wasHiddenOrOffscreen
-
         if clickKind == .right {
             if hasLiveOnscreenBounds {
+                guard !Task.isCancelled else { return false }
                 await performHIDClick(at: center, clickKind: .right, modifiers: cgFlags, holdAfterUpMs: holdMs)
-                if shouldVerifyAndRetryAfterReveal {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    if !didItemRespondVisually(
-                        relatedPIDs: relatedPIDs,
-                        wasAlreadyFrontmost: wasAlreadyFrontmost,
-                        beforeWindowIDs: beforeWindowIDs,
-                        beforePopupWindowIDs: beforePopupWindowIDs,
-                        axElement: axElement
-                    ) {
-                        try? await Task.sleep(for: .milliseconds(320))
-                        if !didItemRespondVisually(
-                            relatedPIDs: relatedPIDs,
-                            wasAlreadyFrontmost: wasAlreadyFrontmost,
-                            beforeWindowIDs: beforeWindowIDs,
-                            beforePopupWindowIDs: beforePopupWindowIDs,
-                            axElement: axElement
-                        ) {
-                            let refreshed = refreshedLiveTarget(
-                                for: targetItem,
-                                fallbackCenter: center,
-                                fallbackAXElement: axElement,
-                                catalog: catalog,
-                                separatorEngine: separatorEngine,
-                                defaultNewItemSection: defaultNewItemSection
-                            )
-                            await performHIDClick(at: refreshed.center, clickKind: .right, modifiers: cgFlags, holdAfterUpMs: holdMs)
-                            try? await Task.sleep(for: .milliseconds(150))
-                            let activeAX = refreshed.axElement ?? axElement
-                            if !didItemRespondVisually(
-                                relatedPIDs: relatedPIDs,
-                                wasAlreadyFrontmost: wasAlreadyFrontmost,
-                                beforeWindowIDs: beforeWindowIDs,
-                                beforePopupWindowIDs: beforePopupWindowIDs,
-                                axElement: activeAX
-                            ), let activeAX {
-                                AXUIElementSetMessagingTimeout(activeAX, 0.25)
-                                var actionsRef: CFArray?
-                                let actionNames = (AXUIElementCopyActionNames(activeAX, &actionsRef) == .success)
-                                    ? (actionsRef as? [String] ?? [])
-                                    : []
-                                if actionNames.contains("AXShowMenu") {
-                                    _ = AXUIElementPerformAction(activeAX, "AXShowMenu" as CFString)
-                                }
-                            }
-                        }
-                    }
-                }
                 return true
             }
 
             if allowPIDFallback,
                targetItem.windowID > 0,
                targetItem.pid > 0 {
+                guard !Task.isCancelled else { return false }
                 await performPIDClick(pid: targetItem.pid, windowID: targetItem.windowID, clickKind: .right, modifiers: cgFlags)
                 try? await Task.sleep(for: .milliseconds(140))
+                guard !Task.isCancelled else { return false }
                 if didItemRespondVisually(
                     relatedPIDs: relatedPIDs,
                     wasAlreadyFrontmost: wasAlreadyFrontmost,
@@ -315,6 +199,7 @@ final class MenuBarReorderService {
             }
 
             if let axElement {
+                guard !Task.isCancelled else { return false }
                 AXUIElementSetMessagingTimeout(axElement, 0.25)
                 var actionsRef: CFArray?
                 let actionNames = (AXUIElementCopyActionNames(axElement, &actionsRef) == .success)
@@ -323,6 +208,7 @@ final class MenuBarReorderService {
                 if actionNames.contains("AXShowMenu") {
                     if AXUIElementPerformAction(axElement, "AXShowMenu" as CFString) == .success {
                         try? await Task.sleep(for: .milliseconds(140))
+                        guard !Task.isCancelled else { return false }
                         if didItemRespondVisually(
                             relatedPIDs: relatedPIDs,
                             wasAlreadyFrontmost: wasAlreadyFrontmost,
@@ -340,59 +226,13 @@ final class MenuBarReorderService {
         }
 
         if hasLiveOnscreenBounds {
+            guard !Task.isCancelled else { return false }
             await performHIDClick(at: center, clickKind: .left, modifiers: cgFlags, holdAfterUpMs: holdMs)
-            if shouldVerifyAndRetryAfterReveal {
-                try? await Task.sleep(for: .milliseconds(150))
-                if !didItemRespondVisually(
-                    relatedPIDs: relatedPIDs,
-                    wasAlreadyFrontmost: wasAlreadyFrontmost,
-                    beforeWindowIDs: beforeWindowIDs,
-                    beforePopupWindowIDs: beforePopupWindowIDs,
-                    axElement: axElement
-                ) {
-                    try? await Task.sleep(for: .milliseconds(320))
-                    if !didItemRespondVisually(
-                        relatedPIDs: relatedPIDs,
-                        wasAlreadyFrontmost: wasAlreadyFrontmost,
-                        beforeWindowIDs: beforeWindowIDs,
-                        beforePopupWindowIDs: beforePopupWindowIDs,
-                        axElement: axElement
-                    ) {
-                        let refreshed = refreshedLiveTarget(
-                            for: targetItem,
-                            fallbackCenter: center,
-                            fallbackAXElement: axElement,
-                            catalog: catalog,
-                            separatorEngine: separatorEngine,
-                            defaultNewItemSection: defaultNewItemSection
-                        )
-                        await performHIDClick(at: refreshed.center, clickKind: .left, modifiers: cgFlags, holdAfterUpMs: holdMs)
-                        try? await Task.sleep(for: .milliseconds(150))
-                        let activeAX = refreshed.axElement ?? axElement
-                        if cgFlags.isEmpty,
-                           !didItemRespondVisually(
-                               relatedPIDs: relatedPIDs,
-                               wasAlreadyFrontmost: wasAlreadyFrontmost,
-                               beforeWindowIDs: beforeWindowIDs,
-                               beforePopupWindowIDs: beforePopupWindowIDs,
-                               axElement: activeAX
-                           ),
-                           let activeAX {
-                            AXUIElementSetMessagingTimeout(activeAX, 0.25)
-                            var actionsRef: CFArray?
-                            let actionNames = (AXUIElementCopyActionNames(activeAX, &actionsRef) == .success)
-                                ? (actionsRef as? [String] ?? [])
-                                : []
-                            let preferredAction = actionNames.contains("AXShowMenu") ? "AXShowMenu" : kAXPressAction
-                            _ = AXUIElementPerformAction(activeAX, preferredAction as CFString)
-                        }
-                    }
-                }
-            }
             return true
         }
 
         if let axElement, cgFlags.isEmpty {
+            guard !Task.isCancelled else { return false }
             AXUIElementSetMessagingTimeout(axElement, 0.25)
             var actionsRef: CFArray?
             let actionNames = (AXUIElementCopyActionNames(axElement, &actionsRef) == .success)
@@ -402,6 +242,7 @@ final class MenuBarReorderService {
             let err = AXUIElementPerformAction(axElement, preferredAction as CFString)
             if err == .success {
                 try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled else { return false }
                 if didItemRespondVisually(
                     relatedPIDs: relatedPIDs,
                     wasAlreadyFrontmost: wasAlreadyFrontmost,
@@ -417,8 +258,10 @@ final class MenuBarReorderService {
         if allowPIDFallback,
            targetItem.windowID > 0,
            targetItem.pid > 0 {
+            guard !Task.isCancelled else { return false }
             await performPIDClick(pid: targetItem.pid, windowID: targetItem.windowID, clickKind: .left, modifiers: cgFlags)
             try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return false }
             if didItemRespondVisually(
                 relatedPIDs: relatedPIDs,
                 wasAlreadyFrontmost: wasAlreadyFrontmost,
@@ -456,17 +299,18 @@ final class MenuBarReorderService {
         catalog: MenuBarCatalogService,
         separatorEngine: StatusBarSeparatorEngine,
         defaultNewItemSection: MenuBarSection
-    ) -> (center: CGPoint, axElement: AXUIElement?) {
+    ) async -> (center: CGPoint, axElement: AXUIElement?) {
         if targetItem.windowID > 0, let liveRect = Self.liveWindowBounds(for: targetItem.windowID) {
             return (CGPoint(x: liveRect.midX, y: liveRect.midY), catalog.axElementsBySnapshotID[targetItem.id] ?? fallbackAXElement)
         }
         let dummyProfile = BarProfile(name: "Temp", itemSections: [targetItem.key.canonicalID: targetItem.section])
-        let refreshed = catalog.scanMenuBarItems(
+        let refreshed = await catalog.scanMenuBarItems(
             boundaries: separatorEngine.currentBoundaries(),
             ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
             profile: dummyProfile,
             ignoreDividerGeometryForSavedRules: true,
-            defaultSectionForUnsaved: defaultNewItemSection
+            defaultSectionForUnsaved: defaultNewItemSection,
+            onlyPIDs: Self.relatedProcessIDs(for: targetItem)
         )
         if let match = bestLiveMatch(for: targetItem, in: refreshed),
            !match.isOffscreen,
@@ -518,10 +362,21 @@ final class MenuBarReorderService {
         return pids
     }
 
-    static func visibleWindowIDs(for pids: Set<Int32>) -> Set<UInt32> {
-        guard !pids.isEmpty else { return [] }
+    struct ObservedAppWindowsSnapshot: Sendable {
+        let regularWindowIDs: Set<UInt32>
+        let popoverWindowIDs: Set<UInt32>
+        let desktopWindowIDs: Set<UInt32>
+    }
+
+    static func observeVisibleWindowsSinglePass(for pids: Set<Int32>) -> ObservedAppWindowsSnapshot {
+        guard !pids.isEmpty else {
+            return ObservedAppWindowsSnapshot(regularWindowIDs: [], popoverWindowIDs: [], desktopWindowIDs: [])
+        }
         let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        var ids = Set<UInt32>()
+        var regularIDs = Set<UInt32>()
+        var popoverIDs = Set<UInt32>()
+        var candidateDesktopIDs = Set<UInt32>()
+
         for w in wins {
             guard let winPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   pids.contains(winPID),
@@ -530,61 +385,40 @@ final class MenuBarReorderService {
                   let bounds = CGRect(dictionaryRepresentation: bDict as CFDictionary) else {
                 continue
             }
-            if bounds.width < 10 || bounds.height < 10 {
-                continue
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+
+            if bounds.width >= 10 && bounds.height >= 10 && !(bounds.height <= 46 && bounds.minY <= 12) {
+                regularIDs.insert(winID)
             }
-            if bounds.height <= 46 && bounds.minY <= 12 {
-                continue
+            if bounds.width >= 40 && bounds.height > 46 {
+                if layer >= 100
+                    || (layer >= 3 && bounds.minY <= 95 && bounds.width <= 920 && bounds.height <= 880)
+                    || (layer == 0 && bounds.minY >= 20 && bounds.minY <= 58 && bounds.width <= 580 && bounds.height <= 720) {
+                    popoverIDs.insert(winID)
+                }
             }
-            ids.insert(winID)
+            if layer == 0 && bounds.width >= 200 && bounds.height >= 150 {
+                candidateDesktopIDs.insert(winID)
+            }
         }
-        return ids
+        let desktopIDs = candidateDesktopIDs.subtracting(popoverIDs)
+        return ObservedAppWindowsSnapshot(
+            regularWindowIDs: regularIDs,
+            popoverWindowIDs: popoverIDs,
+            desktopWindowIDs: desktopIDs
+        )
+    }
+
+    static func visibleWindowIDs(for pids: Set<Int32>) -> Set<UInt32> {
+        observeVisibleWindowsSinglePass(for: pids).regularWindowIDs
     }
 
     static func visibleStatusPopoverWindowIDs(for pids: Set<Int32>) -> Set<UInt32> {
-        guard !pids.isEmpty else { return [] }
-        let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        var ids = Set<UInt32>()
-        for w in wins {
-            guard let winPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pids.contains(winPID),
-                  let winID = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let bDict = w[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: bDict as CFDictionary),
-                  bounds.width >= 40,
-                  bounds.height > 46 else {
-                continue
-            }
-            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            if layer >= 100
-                || (layer >= 3 && bounds.minY <= 95 && bounds.width <= 920 && bounds.height <= 880)
-                || (layer == 0 && bounds.minY >= 20 && bounds.minY <= 58 && bounds.width <= 580 && bounds.height <= 720) {
-                ids.insert(winID)
-            }
-        }
-        return ids
+        observeVisibleWindowsSinglePass(for: pids).popoverWindowIDs
     }
 
     static func visibleRegularDesktopWindowIDs(for pids: Set<Int32>) -> Set<UInt32> {
-        guard !pids.isEmpty else { return [] }
-        let popoverIDs = visibleStatusPopoverWindowIDs(for: pids)
-        let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        var ids = Set<UInt32>()
-        for w in wins {
-            guard let winPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pids.contains(winPID),
-                  let winID = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  !popoverIDs.contains(winID),
-                  let bDict = w[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: bDict as CFDictionary) else {
-                continue
-            }
-            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            if layer == 0 && bounds.width >= 200 && bounds.height >= 150 {
-                ids.insert(winID)
-            }
-        }
-        return ids
+        observeVisibleWindowsSinglePass(for: pids).desktopWindowIDs
     }
 
     static func visiblePopupMenuWindowIDs() -> Set<UInt32> {
@@ -657,6 +491,7 @@ final class MenuBarReorderService {
             return true
         }
         if let axElement {
+            AXUIElementSetMessagingTimeout(axElement, 0.15)
             var selectedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axElement, kAXSelectedAttribute as CFString, &selectedRef) == .success,
                let selected = selectedRef as? Bool, selected {
@@ -787,10 +622,11 @@ final class MenuBarReorderService {
         ownIDs: Set<UInt32>,
         profile: BarProfile
     ) async -> MenuBarItemSnapshot? {
-        let refreshed = catalog.scanMenuBarItems(
+        let refreshed = await catalog.scanMenuBarItems(
             boundaries: boundaries,
             ownWindowNumbers: ownIDs,
-            profile: profile
+            profile: profile,
+            onlyPIDs: Self.relatedProcessIDs(for: item)
         )
         return bestLiveMatch(for: item, in: refreshed)
     }
@@ -847,7 +683,7 @@ final class MenuBarReorderService {
 
         let boundaries = separatorEngine.currentBoundaries()
         let ownIDs = separatorEngine.ownStatusWindowNumbers()
-        let refreshed = catalog.scanMenuBarItems(
+        let refreshed = await catalog.scanMenuBarItems(
             boundaries: boundaries,
             ownWindowNumbers: ownIDs,
             profile: activeProfile
@@ -869,18 +705,47 @@ final class MenuBarReorderService {
         let neighbor = sameSection[neighborIdx]
         guard neighbor.isMovable else { return .itemPinnedBySystem }
 
+        let initialItemMidX = liveItem.bounds.midX
         let targetX = towardLeft
             ? max(140.0, neighbor.bounds.x - 10.0)
             : neighbor.bounds.x + neighbor.bounds.width + 10.0
         let dragY = liveItem.bounds.midY
 
         await performCommandDrag(
-            from: CGPoint(x: liveItem.bounds.midX, y: dragY),
+            from: CGPoint(x: initialItemMidX, y: dragY),
             to: CGPoint(x: targetX, y: dragY),
             windowID: liveItem.windowID
         )
-        try? await Task.sleep(for: .milliseconds(180))
-        return .success
+        try? await Task.sleep(for: .milliseconds(220))
+
+        let postRescan = await catalog.scanMenuBarItems(
+            boundaries: separatorEngine.currentBoundaries(),
+            ownWindowNumbers: separatorEngine.ownStatusWindowNumbers(),
+            profile: activeProfile
+        )
+        guard let afterItem = postRescan.first(where: {
+            $0.key.canonicalID == item.key.canonicalID
+                && $0.pid == item.pid
+                && !$0.isOffscreen
+                && ScreenMenuBarBounds.isOnscreen($0.bounds)
+        }) else {
+            return .dragDidNotMove
+        }
+        if let afterNeighbor = postRescan.first(where: {
+            $0.key.canonicalID == neighbor.key.canonicalID
+                && $0.pid == neighbor.pid
+                && !$0.isOffscreen
+                && ScreenMenuBarBounds.isOnscreen($0.bounds)
+        }) {
+            let didSwap = towardLeft
+                ? (afterItem.bounds.midX < afterNeighbor.bounds.midX)
+                : (afterItem.bounds.midX > afterNeighbor.bounds.midX)
+            return didSwap ? .success : .dragDidNotMove
+        }
+        let didShift = towardLeft
+            ? (afterItem.bounds.midX < initialItemMidX - 6.0)
+            : (afterItem.bounds.midX > initialItemMidX + 6.0)
+        return didShift ? .success : .dragDidNotMove
     }
 
     private func computeTargetX(
@@ -995,41 +860,6 @@ final class MenuBarReorderService {
         return rect
     }
 
-    /// Ice-style session event click bound directly to `windowID` (`clickState = 1` on down, `0` on up,
-    /// double mouseUp to avoid stuck highlight state) without fighting cursor hit-testing.
-    private func performWindowBoundSessionClick(
-        at point: CGPoint,
-        windowID: UInt32,
-        clickKind: MenuBarClickKind = .left,
-        modifiers: CGEventFlags = []
-    ) async {
-        guard windowID > 0, let source = CGEventSource(stateID: .hidSystemState) else { return }
-        source.localEventsSuppressionInterval = 0
-
-        let downType: CGEventType = (clickKind == .right) ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = (clickKind == .right) ? .rightMouseUp : .leftMouseUp
-        let button: CGMouseButton = (clickKind == .right) ? .right : .left
-        let buttonNumber: Int64 = (clickKind == .right) ? 1 : 0
-
-        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
-              let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) else {
-            return
-        }
-
-        down.flags = modifiers
-        up.flags = modifiers
-        down.setIntegerValueField(.mouseEventClickState, value: 1)
-        up.setIntegerValueField(.mouseEventClickState, value: 1)
-        down.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-        up.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
-        Self.bindWindow(down, windowID)
-        Self.bindWindow(up, windowID)
-
-        down.post(tap: .cgSessionEventTap)
-        try? await Task.sleep(for: .milliseconds(28))
-        up.post(tap: .cgSessionEventTap)
-    }
-
     /// Physical HID click on `.cghidEventTap`: warps hardware cursor first so MenuBarAgent & Qt apps (`Macs Fan Control`)
     /// register real pointer presence, posts clean mouse down/up (`clickState = 1` down / `0` up), then restores cursor.
     private func performHIDClick(
@@ -1047,10 +877,26 @@ final class MenuBarReorderService {
         let button: CGMouseButton = (clickKind == .right) ? .right : .left
         let buttonNumber: Int64 = (clickKind == .right) ? 1 : 0
 
-        let optionDown = modifiers.contains(.maskAlternate) ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: true) : nil
-        let optionUp = modifiers.contains(.maskAlternate) ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: false) : nil
+        let physicalOptionHeld = CGEventSource.keyState(.combinedSessionState, key: 0x3a)
+        let shouldSynthesizeOption = modifiers.contains(.maskAlternate) && !physicalOptionHeld
+        let optionDown = shouldSynthesizeOption ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: true) : nil
+        let optionUp = shouldSynthesizeOption ? CGEvent(keyboardEventSource: source, virtualKey: 0x3a, keyDown: false) : nil
+        var didPostOptionDown = false
+        var didRestoreCursor = false
 
-        optionDown?.post(tap: .cghidEventTap)
+        defer {
+            if !didRestoreCursor, let savedCursor {
+                CGWarpMouseCursorPosition(savedCursor)
+            }
+            if didPostOptionDown, let optionUp {
+                optionUp.post(tap: .cghidEventTap)
+            }
+        }
+
+        if let optionDown {
+            optionDown.post(tap: .cghidEventTap)
+            didPostOptionDown = true
+        }
 
         CGWarpMouseCursorPosition(point)
         CGAssociateMouseAndMouseCursorPosition(1)
@@ -1078,11 +924,13 @@ final class MenuBarReorderService {
             CGWarpMouseCursorPosition(savedCursor)
             try? await Task.sleep(for: .milliseconds(10))
             CGWarpMouseCursorPosition(savedCursor)
+            didRestoreCursor = true
         }
 
-        if let optionUp {
+        if didPostOptionDown {
             try? await Task.sleep(for: .milliseconds(60))
-            optionUp.post(tap: .cghidEventTap)
+            optionUp?.post(tap: .cghidEventTap)
+            didPostOptionDown = false
         }
     }
 
@@ -1106,6 +954,11 @@ final class MenuBarReorderService {
         let savedCursor = CGEvent(source: nil)?.location
         guard let source = CGEventSource(stateID: .hidSystemState) else { return }
         source.localEventsSuppressionInterval = 0
+        defer {
+            if let savedCursor {
+                CGWarpMouseCursorPosition(savedCursor)
+            }
+        }
 
         let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left)
         Self.bindWindow(move, windowID)

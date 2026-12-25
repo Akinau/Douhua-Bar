@@ -514,7 +514,7 @@ private struct GeneralTabView: View {
                             TextField("豆", text: $appState.settings.customMainIconText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 90)
-                                .onChange(of: appState.settings.customMainIconText) { _, _ in appState.saveSettings() }
+                                .onChange(of: appState.settings.customMainIconText) { _, _ in appState.scheduleSave() }
                         }
                     }
 
@@ -857,7 +857,7 @@ private struct MenuBarLivePreviewOrganizerTab: View {
                     Spacer()
 
                     Button {
-                        appState.applySmartOrganization()
+                        appState.confirmAndApplySmartOrganization()
                     } label: {
                         Label(l10n.smartOrganizeBtn, systemImage: "wand.and.stars")
                     }
@@ -1005,14 +1005,14 @@ private struct MenuBarLivePreviewOrganizerTab: View {
                                 TextField("", text: $spacer.customText)
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 55)
-                                    .onChange(of: spacer.customText) { _, _ in appState.saveSettings() }
+                                    .onChange(of: spacer.customText) { _, _ in appState.scheduleSave() }
                             }
                             Text("\(l10n.widthLabel) \(Int(spacer.width))px")
                                 .font(.caption)
                                 .frame(width: 72)
                             Slider(value: $spacer.width, in: 8...64, step: 2)
                                 .frame(width: 120)
-                                .onChange(of: spacer.width) { _, _ in appState.saveSettings() }
+                                .onChange(of: spacer.width) { _, _ in appState.scheduleSave() }
                             Spacer()
                             Button(role: .destructive) {
                                 let sid = spacer.id
@@ -1617,7 +1617,7 @@ private struct DouhuaBarTabView: View {
                             .onChange(of: glassTintColor) { _, newColor in
                                 if let hex = newColor.toHexString() {
                                     appState.settings.floatingBarTintHex = hex
-                                    appState.saveSettings()
+                                    appState.scheduleSave()
                                 }
                             }
                     }
@@ -1626,14 +1626,14 @@ private struct DouhuaBarTabView: View {
                         Text("\(l10n.cornerRadiusLabel): \(Int(appState.settings.floatingBarCornerRadius)) pt")
                             .frame(width: 150, alignment: .leading)
                         Slider(value: $appState.settings.floatingBarCornerRadius, in: 8...26, step: 1)
-                            .onChange(of: appState.settings.floatingBarCornerRadius) { _, _ in appState.saveSettings() }
+                            .onChange(of: appState.settings.floatingBarCornerRadius) { _, _ in appState.scheduleSave() }
                     }
 
                     HStack {
                         Text("\(l10n.iconSizeLabel): \(Int(appState.settings.floatingBarIconSize)) pt")
                             .frame(width: 150, alignment: .leading)
                         Slider(value: $appState.settings.floatingBarIconSize, in: 20...42, step: 2)
-                            .onChange(of: appState.settings.floatingBarIconSize) { _, _ in appState.saveSettings() }
+                            .onChange(of: appState.settings.floatingBarIconSize) { _, _ in appState.scheduleSave() }
                     }
                 }
                 .padding(16)
@@ -1737,7 +1737,7 @@ private struct StylingTabView: View {
                         .onChange(of: barTintColor) { _, newColor in
                             if let hex = newColor.toHexString() {
                                 appState.settings.menuBarStyling.tintHex = hex
-                                appState.saveSettings()
+                                appState.scheduleSave()
                             }
                         }
 
@@ -1745,14 +1745,14 @@ private struct StylingTabView: View {
                         Text("\(l10n.menuBarStylingOpacity): \(Int(appState.settings.menuBarStyling.opacity * 100))%")
                             .frame(width: 150, alignment: .leading)
                         Slider(value: $appState.settings.menuBarStyling.opacity, in: 0.08...0.75, step: 0.02)
-                            .onChange(of: appState.settings.menuBarStyling.opacity) { _, _ in appState.saveSettings() }
+                            .onChange(of: appState.settings.menuBarStyling.opacity) { _, _ in appState.scheduleSave() }
                     }
 
                     HStack {
                         Text("\(l10n.cornerRadiusLabel): \(Int(appState.settings.menuBarStyling.cornerRadius)) pt")
                             .frame(width: 150, alignment: .leading)
                         Slider(value: $appState.settings.menuBarStyling.cornerRadius, in: 4...16, step: 1)
-                            .onChange(of: appState.settings.menuBarStyling.cornerRadius) { _, _ in appState.saveSettings() }
+                            .onChange(of: appState.settings.menuBarStyling.cornerRadius) { _, _ in appState.scheduleSave() }
                     }
 
                     Toggle(l10n.menuBarStylingBorder, isOn: $appState.settings.menuBarStyling.showBorderHighlight)
@@ -1856,7 +1856,7 @@ private struct AutomationTabView: View {
                             TextField("", text: $profile.name)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 150)
-                                .onChange(of: profile.name) { _, _ in appState.saveSettings() }
+                                .onChange(of: profile.name) { _, _ in appState.scheduleSave() }
 
                             Toggle(l10n.preferFloatingBarToggle, isOn: $profile.preferFloatingBar)
                                 .onChange(of: profile.preferFloatingBar) { _, _ in appState.saveSettings() }
@@ -1866,21 +1866,14 @@ private struct AutomationTabView: View {
 
                             if profile.autoCollapseEnabled {
                                 Stepper(l10n.secondsSuffix(Int(profile.autoCollapseDelay)), value: $profile.autoCollapseDelay, in: BarProfile.autoCollapseDelayRange, step: 1)
-                                    .onChange(of: profile.autoCollapseDelay) { _, _ in appState.saveSettings() }
+                                    .onChange(of: profile.autoCollapseDelay) { _, _ in appState.scheduleSave() }
                             }
 
                             Spacer()
 
                             if appState.settings.profiles.count > 1 {
                                 Button(role: .destructive) {
-                                    let idToDelete = profile.id
-                                    let wasActive = (appState.settings.activeProfileId == idToDelete)
-                                    appState.settings.profiles.removeAll { $0.id == idToDelete }
-                                    if wasActive, let fallback = appState.settings.profiles.first {
-                                        appState.switchProfile(to: fallback.id)
-                                    } else {
-                                        appState.saveSettings()
-                                    }
+                                    appState.confirmAndDeleteProfile(id: profile.id)
                                 } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
                             }
@@ -2322,7 +2315,12 @@ private struct ShortcutRecorderRow: View {
             if flags.contains(.shift) { carbonMods |= 512 }
             if flags.contains(.option) { carbonMods |= 2048 }
             if flags.contains(.control) { carbonMods |= 4096 }
-            guard carbonMods != 0 else { return nil }
+            let functionKeyCodes: Set<UInt16> = [
+                122, 120, 99, 118, 96, 97, 98, 100, 101, 109,
+                103, 111, 105, 107, 113, 106, 64, 79, 80, 90
+            ]
+            let hasPrimaryModifier = (carbonMods & (256 | 2048 | 4096)) != 0
+            guard hasPrimaryModifier || functionKeyCodes.contains(event.keyCode) else { return nil }
             combo = ShortcutKeyCombo(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods)
             stopRecording()
             return nil
@@ -2396,7 +2394,7 @@ private struct ProcessHygieneTabView: View {
                                     .foregroundStyle(proc.memoryMB >= 200 ? .orange : .primary)
 
                                 Button(l10n.quitAppBtn) {
-                                    appState.quitMenuBarApp(pid: proc.pid)
+                                    appState.confirmAndQuitMenuBarApp(pid: proc.pid, appName: proc.appName)
                                 }
                                 .controlSize(.small)
                             }
@@ -2552,7 +2550,7 @@ private struct ToppingsTabView: View {
                                 .frame(width: 110, alignment: .leading)
                             Slider(value: $appState.settings.toppingSoundVolume, in: 0.1...1.0, step: 0.05)
                                 .onChange(of: appState.settings.toppingSoundVolume) { _, _ in
-                                    appState.saveSettings()
+                                    appState.scheduleSave()
                                 }
                         }
                     }
@@ -2672,7 +2670,7 @@ private struct ToppingsTabView: View {
                                     }
                                     .controlSize(.mini)
                                     Button(l10n.killPortBtn) {
-                                        appState.toppingsService.releasePort(pid: port.pid)
+                                        appState.toppingsService.confirmAndReleasePort(port, l10n: l10n)
                                     }
                                     .controlSize(.mini)
                                 }
@@ -2772,6 +2770,12 @@ private struct ToppingsTabView: View {
             }
             .padding(22)
         }
+        .onAppear {
+            appState.toppingsService.setToppingsUIVisible(true, source: "settingsTab")
+        }
+        .onDisappear {
+            appState.toppingsService.setToppingsUIVisible(false, source: "settingsTab")
+        }
     }
 }
 
@@ -2856,7 +2860,7 @@ private struct PrivacyRecoveryTabView: View {
                             appState.catalogService.openScreenRecordingSettings()
                         }
                         Button(l10n.recapturePreviewsBtn) {
-                            Task { await appState.refreshCatalog(captureSnapshots: true) }
+                            Task { await appState.recaptureAllMenuBarGlyphs() }
                         }
                     }
                 }
@@ -2996,6 +3000,11 @@ private struct PrivacyRecoveryTabView: View {
                             get: { appState.settings.diagnosticCaptureEnabled },
                             set: { appState.setDiagnosticCaptureEnabled($0) }
                         )
+                    )
+
+                    Toggle(
+                        l10n.diagIncludeRawTitlesToggle,
+                        isOn: $appState.includeRawMenuTitlesInDiagnostics
                     )
 
                     if let banner = appState.statusBannerMessage, !banner.isEmpty {

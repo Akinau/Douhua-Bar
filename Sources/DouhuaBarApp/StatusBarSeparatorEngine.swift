@@ -574,13 +574,14 @@ final class StatusBarSeparatorEngine: NSObject {
             return 760
         }
 
+        let screenMinX = screen.frame.minX
         let mainMinX = frameInCGCoordinates(for: mainToggleItem)?.minX
         let divMaxX = frameInCGCoordinates(for: dividerItem)?.maxX
         let effectiveRightX: CGFloat = {
-            if let d = divMaxX, (dividerItem?.length ?? 0) < 100, d > 200 {
+            if let d = divMaxX, (dividerItem?.length ?? 0) < 100, d > screenMinX + 120 {
                 return d
             }
-            if let m = mainMinX, m > 200 {
+            if let m = mainMinX, m > screenMinX + 120 {
                 return m - 8
             }
             return screen.frame.maxX - 240
@@ -595,6 +596,23 @@ final class StatusBarSeparatorEngine: NSObject {
 
         let barHalfSpan = (effectiveRightX - screen.frame.minX) * 0.62
         return CGFloat(min(max(640.0, Double(barHalfSpan)), 820.0))
+    }
+
+    func liveVisibleStatusItemFramesInCG() -> [CGRect] {
+        var candidates: [NSStatusItem?] = [mainToggleItem, focusMirrorItem]
+        for spacer in spacerItems.values {
+            candidates.append(spacer)
+        }
+        var frames: [CGRect] = []
+        for item in candidates {
+            guard let item, item.isVisible, item.length < 100,
+                  let frame = frameInCGCoordinates(for: item),
+                  frame.width > 0.5, frame.width < 120.0, frame.height > 4.0 else {
+                continue
+            }
+            frames.append(frame)
+        }
+        return frames
     }
 
     private func setStatusItemVisible(

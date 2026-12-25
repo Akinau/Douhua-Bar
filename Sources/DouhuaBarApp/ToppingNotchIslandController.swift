@@ -51,6 +51,7 @@ final class ToppingNotchIslandController {
         bannerDismissTask = nil
         delayedRefreshTask?.cancel()
         delayedRefreshTask = nil
+        appState?.toppingsService.setToppingsUIVisible(false, source: "notchIsland")
         removeOutsideMonitors()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -94,6 +95,7 @@ final class ToppingNotchIslandController {
     func setExpanded(_ expanded: Bool) {
         guard uiState.isExpanded != expanded, let appState else { return }
         uiState.isExpanded = expanded
+        appState.toppingsService.setToppingsUIVisible(expanded, source: "notchIsland")
         if expanded {
             installOutsideMonitors()
             // Defer lsof/process scan until after the 180ms expansion animation completes to keep UI stutter-free.
@@ -472,7 +474,7 @@ private struct ToppingIslandView: View {
                                     .controlSize(.mini)
 
                                     Button {
-                                        appState.toppingsService.releasePort(pid: port.pid)
+                                        appState.toppingsService.confirmAndReleasePort(port, l10n: l10n)
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9, weight: .bold))

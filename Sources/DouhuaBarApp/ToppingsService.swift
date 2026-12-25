@@ -23,9 +23,28 @@ final class ToppingsService {
     private var hasCompletedInitialPortBaseline = false
     private var isAIAgentHubEnabled = false
     private var isScanningPorts = false
+    private var portScanGeneration: UInt64 = 0
+    private var toppingsUIVisibleSources = Set<String>()
     private var lastPortRefreshDate: Date = .distantPast
     private var devPortMonitorTimer: Timer?
     private var devPortScanTask: Task<Void, Never>?
+
+    func setToppingsUIVisible(_ visible: Bool, source: String) {
+        let wasVisible = !toppingsUIVisibleSources.isEmpty
+        if visible {
+            toppingsUIVisibleSources.insert(source)
+        } else {
+            toppingsUIVisibleSources.remove(source)
+        }
+        let isVisibleNow = !toppingsUIVisibleSources.isEmpty
+        guard isAIAgentHubEnabled else { return }
+        if wasVisible != isVisibleNow {
+            rescheduleDevPortMonitorTimer()
+            if isVisibleNow {
+                refreshDevPorts(force: false)
+            }
+        }
+    }
 
     var hasDismissibleNotifications: Bool {
         !pushedAgentEntries.isEmpty
@@ -143,19 +162,47 @@ final class ToppingsService {
         stagedFiles.removeAll { $0 == url }
     }
 
-    func upsertAgentStatus(_ entry: AgentStatusEntry, notifyUser: Bool = true) {
-        if let idx = pushedAgentEntries.firstIndex(where: { $0.id == entry.id }) {
-            pushedAgentEntries[idx] = entry
-        } else {
-            pushedAgentEntries.insert(entry, at: 0)
+    private static func sanitizeField(_ raw: String, maxLength: Int) -> String {
+        let cleanedScalars = raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
         }
-        if let idx = agentEntries.firstIndex(where: { $0.id == entry.id }) {
-            agentEntries[idx] = entry
+        let cleaned = String(String.UnicodeScalarView(cleanedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(maxLength))
+    }
+
+    func upsertAgentStatus(
+        _ entry: AgentStatusEntry,
+        notifyUser: Bool = true,
+        allowExternalFocusBundle: Bool = true
+    ) {
+        let safeID = Self.sanitizeField(entry.id, maxLength: 96)
+        let safeSource = Self.sanitizeField(entry.source, maxLength: 48)
+        let safeState = Self.sanitizeField(entry.state, maxLength: 24)
+        let safeTitle = Self.sanitizeField(entry.title, maxLength: 160)
+        guard !safeID.isEmpty, !safeTitle.isEmpty else { return }
+        let safeFocus = allowExternalFocusBundle ? Self.sanitizeField(entry.focusBundle, maxLength: 128) : ""
+        let sanitized = AgentStatusEntry(
+            id: safeID,
+            source: safeSource.isEmpty ? "Agent" : safeSource,
+            state: safeState.isEmpty ? "info" : safeState,
+            title: safeTitle,
+            focusBundle: safeFocus,
+            updatedAt: entry.updatedAt
+        )
+        if let idx = pushedAgentEntries.firstIndex(where: { $0.id == sanitized.id }) {
+            pushedAgentEntries[idx] = sanitized
         } else {
-            agentEntries.insert(entry, at: 0)
+            pushedAgentEntries.insert(sanitized, at: 0)
+        }
+        if let idx = agentEntries.firstIndex(where: { $0.id == sanitized.id }) {
+            agentEntries[idx] = sanitized
+        } else {
+            agentEntries.insert(sanitized, at: 0)
         }
         if notifyUser {
-            onLiveNotificationArrived?(entry)
+            onLiveNotificationArrived?(sanitized)
         }
     }
 
@@ -217,6 +264,8 @@ final class ToppingsService {
             return
         }
         isScanningPorts = true
+        portScanGeneration &+= 1
+        let scanGeneration = portScanGeneration
         lastPortRefreshDate = Date()
 
         let workspaceAgents = Self.detectWorkspaceAIAgents()
@@ -228,9 +277,13 @@ final class ToppingsService {
             let buildProcs = processScan.buildTasks
             await MainActor.run {
                 guard let self else { return }
+                guard !Task.isCancelled,
+                      self.isAIAgentHubEnabled,
+                      self.portScanGeneration == scanGeneration else {
+                    return
+                }
                 self.isScanningPorts = false
                 self.devPortScanTask = nil
-                guard !Task.isCancelled, self.isAIAgentHubEnabled else { return }
                 let now = Date()
 
                 let currentPortsByNum = Dictionary(uniqueKeysWithValues: ports.map { ($0.port, $0) })
@@ -331,15 +384,67 @@ final class ToppingsService {
         }
     }
 
-    func releasePort(pid: Int32) {
+    func confirmAndReleasePort(_ portInfo: DevPortInfo, l10n: L10n) {
+        let pid = portInfo.pid
+        let port = portInfo.port
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.terminate()
-        } else {
-            Darwin.kill(pid, SIGTERM)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.confirmReleasePortTitle(port, portInfo.processName, pid)
+        alert.addButton(withTitle: l10n.confirmActionBtn)
+        alert.addButton(withTitle: l10n.cancelBtn)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard Self.verifyPIDIsListeningOnPort(pid: pid, port: port) else {
+                await MainActor.run {
+                    self?.refreshDevPorts(force: true)
+                }
+                return
+            }
+            await MainActor.run {
+                guard let self else { return }
+                if let app = NSRunningApplication(processIdentifier: pid) {
+                    app.terminate()
+                } else {
+                    Darwin.kill(pid, SIGTERM)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.refreshDevPorts(force: true)
+                }
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            self.refreshDevPorts()
+    }
+
+    nonisolated private static func verifyPIDIsListeningOnPort(pid: Int32, port: Int) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        proc.arguments = ["-nP", "-a", "-p", String(pid), "-iTCP:\(String(port))", "-sTCP:LISTEN", "-F", "pn"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0,
+                  let text = String(data: data, encoding: .utf8) else {
+                return false
+            }
+            var sawPID = false
+            var sawPort = false
+            let expectedPIDLine = "p\(pid)"
+            let expectedPortSuffix = ":\(port)"
+            for line in text.split(separator: "\n") {
+                if line == expectedPIDLine {
+                    sawPID = true
+                } else if line.hasPrefix("n") && line.hasSuffix(expectedPortSuffix) {
+                    sawPort = true
+                }
+            }
+            return sawPID && sawPort
+        } catch {
+            return false
         }
     }
 
@@ -584,7 +689,7 @@ final class ToppingsService {
             if let entry = Self.acceptSocketConnectionOffMain(listenFD: listenFD) {
                 Task { @MainActor [weak self] in
                     guard let self, self.isAIAgentHubEnabled else { return }
-                    self.upsertAgentStatus(entry)
+                    self.upsertAgentStatus(entry, notifyUser: true, allowExternalFocusBundle: false)
                 }
             }
         }
@@ -613,9 +718,12 @@ final class ToppingsService {
 
         var payload = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
         while payload.count < 65_536 {
+            guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { return nil }
             let n = Darwin.read(client, &buf, buf.count)
-            if n <= 0 { break }
+            if n == 0 { break }
+            if n < 0 { return nil }
             payload.append(contentsOf: buf[0..<n])
         }
         guard !payload.isEmpty else { return nil }
@@ -624,17 +732,26 @@ final class ToppingsService {
 
     private func startDevPortMonitorIfNeeded() {
         guard devPortMonitorTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+        rescheduleDevPortMonitorTimer()
+    }
+
+    private func rescheduleDevPortMonitorTimer() {
+        devPortMonitorTimer?.invalidate()
+        devPortMonitorTimer = nil
+        guard isAIAgentHubEnabled else { return }
+        let interval: TimeInterval = toppingsUIVisibleSources.isEmpty ? 75.0 : 20.0
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshDevPorts(force: false)
             }
         }
-        timer.tolerance = 5.0
+        timer.tolerance = interval * 0.25
         devPortMonitorTimer = timer
     }
 
     private func stopAIAgentHub() {
         isAIAgentHubEnabled = false
+        portScanGeneration &+= 1
         devPortScanTask?.cancel()
         devPortScanTask = nil
         isScanningPorts = false

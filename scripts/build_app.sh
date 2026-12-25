@@ -51,6 +51,10 @@ case "${1:-}" in
   expand) open "douhuabar://expand" ;;
   focus)
     STATE="${2:-toggle}"
+    case "$STATE" in
+      on|off|toggle) ;;
+      *) echo "Invalid focus state: $STATE (expected on|off|toggle)" >&2; exit 1 ;;
+    esac
     open "douhuabar://focus?state=$STATE"
     ;;
   organize) open "douhuabar://organize" ;;
@@ -60,6 +64,10 @@ case "${1:-}" in
   reset) open "douhuabar://reset" ;;
   diagnostics)
     ACTION="${2:-export}"
+    case "$ACTION" in
+      start|on|enable|stop|off|disable|clear|open|export) ;;
+      *) echo "Invalid diagnostics action: $ACTION" >&2; exit 1 ;;
+    esac
     open "douhuabar://diagnostics?action=$ACTION"
     ;;
   quit) open "douhuabar://quit" ;;
@@ -90,6 +98,7 @@ PY_EOF
     open "douhuabar://notify?$QUERY"
     ;;
   export)
+    [[ -f "$CFG" ]] || { echo "Config not found: $CFG" >&2; exit 1; }
     cat "$CFG"
     ;;
   *)
@@ -246,11 +255,17 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
 fi
 
 if [[ -n "$SIGN_IDENTITY" && "$SIGN_IDENTITY" != "-" ]]; then
-    echo "▶ Signing $APP_BUNDLE with stable identity: $SIGN_IDENTITY..."
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    echo "▶ Signing $APP_BUNDLE with stable identity: $SIGN_IDENTITY (Hardened Runtime)..."
+    TIMESTAMP_FLAG="--timestamp=none"
+    if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application:* ]]; then
+        TIMESTAMP_FLAG="--timestamp"
+    fi
+    codesign --force --options runtime "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY" "$CONTENTS_DIR/SharedSupport/bin/douhua"
+    codesign --force --options runtime "$TIMESTAMP_FLAG" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
-    echo "▶ Signing $APP_BUNDLE (ad-hoc)..."
-    codesign --force --deep --sign - "$APP_BUNDLE"
+    echo "▶ Signing $APP_BUNDLE (ad-hoc, Hardened Runtime)..."
+    codesign --force --options runtime --timestamp=none --sign - "$CONTENTS_DIR/SharedSupport/bin/douhua"
+    codesign --force --options runtime --timestamp=none --sign - "$APP_BUNDLE"
 fi
 
 echo "✔ Built successfully: $APP_BUNDLE"

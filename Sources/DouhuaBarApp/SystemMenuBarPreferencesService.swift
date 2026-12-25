@@ -137,7 +137,10 @@ final class SystemMenuBarPreferencesService {
         panel.accessoryView = holder
 
         let handleSelection: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, response == .OK, let url = panel.url else {
+            guard let self,
+                  response == .OK,
+                  let url = panel.url,
+                  url.lastPathComponent == "com.apple.MenuBar.plist" else {
                 completion?(false)
                 return
             }
@@ -566,14 +569,19 @@ final class SystemMenuBarPreferencesService {
     }
 
     /// Bartender 7 zero-restart refresh trick (`FUN_10067ed28`): temporarily nudges a single entry in
-    /// `TrailingItemPreferredPositions` by +1pt and restores it 150ms later so MenuBarAgent reloads
-    /// `TrackedApplications` visibility immediately without killing ControlCenter.
+    /// `TrailingItemPreferredPositions` by +1pt and restores only that key 150ms later so MenuBarAgent reloads
+    /// `TrackedApplications` visibility immediately without killing ControlCenter or overwriting concurrent changes.
     @discardableResult
     func nudgeTrailingPositionsForLiveVisibilityRefresh() async -> Bool {
         guard let target = prepareTrailingPositionsNudge() else { return false }
         writeTrailingPositions(target.nudged, viaBookmarkedURL: target.viaBookmarkedURL, domain: target.domain)
         try? await Task.sleep(for: .milliseconds(150))
-        writeTrailingPositions(target.original, viaBookmarkedURL: target.viaBookmarkedURL, domain: target.domain)
+        revertSingleTrailingPositionKey(
+            key: target.nudgedKey,
+            originalValue: target.originalValue,
+            viaBookmarkedURL: target.viaBookmarkedURL,
+            domain: target.domain
+        )
         return true
     }
 
@@ -583,18 +591,25 @@ final class SystemMenuBarPreferencesService {
         guard let target = prepareTrailingPositionsNudge() else { return false }
         writeTrailingPositions(target.nudged, viaBookmarkedURL: target.viaBookmarkedURL, domain: target.domain)
         usleep(120_000)
-        writeTrailingPositions(target.original, viaBookmarkedURL: target.viaBookmarkedURL, domain: target.domain)
+        revertSingleTrailingPositionKey(
+            key: target.nudgedKey,
+            originalValue: target.originalValue,
+            viaBookmarkedURL: target.viaBookmarkedURL,
+            domain: target.domain
+        )
         return true
     }
 
     private func prepareTrailingPositionsNudge() -> (
-        original: [String: Any],
+        nudgedKey: String,
+        originalValue: Any,
         nudged: [String: Any],
         domain: String,
         viaBookmarkedURL: Bool
     )? {
         func buildNudge(from positions: [String: Any], domain: String, viaBookmarkedURL: Bool) -> (
-            original: [String: Any],
+            nudgedKey: String,
+            originalValue: Any,
             nudged: [String: Any],
             domain: String,
             viaBookmarkedURL: Bool
@@ -606,7 +621,7 @@ final class SystemMenuBarPreferencesService {
                 guard val.isFinite, abs(val) <= 1_000_000_000.0 else { continue }
                 var nudged = positions
                 nudged[key] = val + 1.0
-                return (positions, nudged, domain, viaBookmarkedURL)
+                return (key, num, nudged, domain, viaBookmarkedURL)
             }
             return nil
         }
@@ -625,7 +640,8 @@ final class SystemMenuBarPreferencesService {
         }
 
         if let builtFromPlist = withBookmarkedPlistURL({ url -> (
-            original: [String: Any],
+            nudgedKey: String,
+            originalValue: Any,
             nudged: [String: Any],
             domain: String,
             viaBookmarkedURL: Bool
@@ -652,6 +668,39 @@ final class SystemMenuBarPreferencesService {
         }
 
         return nil
+    }
+
+    private func revertSingleTrailingPositionKey(
+        key: String,
+        originalValue: Any,
+        viaBookmarkedURL: Bool,
+        domain: String
+    ) {
+        var livePositions: [String: Any]?
+        if viaBookmarkedURL {
+            livePositions = withBookmarkedPlistURL({ url -> [String: Any]? in
+                let d = url.deletingPathExtension().path as CFString
+                if let live = CFPreferencesCopyValue(
+                    "TrailingItemPreferredPositions" as CFString,
+                    d,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                ) as? [String: Any] {
+                    return live
+                }
+                return self.readFullMenuBarPlist(at: url)?.plist["TrailingItemPreferredPositions"] as? [String: Any]
+            }) ?? nil
+        } else {
+            livePositions = CFPreferencesCopyValue(
+                "TrailingItemPreferredPositions" as CFString,
+                domain as CFString,
+                kCFPreferencesCurrentUser,
+                kCFPreferencesAnyHost
+            ) as? [String: Any]
+        }
+        guard var updated = livePositions else { return }
+        updated[key] = originalValue
+        writeTrailingPositions(updated, viaBookmarkedURL: viaBookmarkedURL, domain: domain)
     }
 
     private func writeTrailingPositions(_ positions: [String: Any], viaBookmarkedURL: Bool, domain: String) {

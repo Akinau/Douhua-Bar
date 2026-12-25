@@ -449,34 +449,43 @@ public enum TrackedApplicationsPlistCodec {
                 matchedHiddenBundleIDs.formUnion(matchedHidden)
                 let combinedKeys = entryBundles.union(entryPathKeys)
                 let trackingKeys: Set<String> = combinedKeys.isEmpty ? matchedHidden : combinedKeys
-                activelyHiddenJournalKeys.formUnion(trackingKeys)
-                allSeenTrackingKeys.formUnion(trackingKeys)
-                for key in trackingKeys {
-                    if updatedJournal[key] == nil || updatedJournal[key] == false {
-                        updatedJournal[key] = true
-                    }
-                }
-                if currentAllowed != false {
-                    entry["isAllowed"] = false
-                    entries[idx] = entry
-                    changedBundleIDs.formUnion(matchedHidden)
+                let wasManagedByUs = !journalKeysForEntry.isEmpty
+                // Preserve entries already disabled in macOS System Settings (`currentAllowed == false && !wasManagedByUs`)
+                // so unhiding or quitting never turns them back on.
+                if currentAllowed == true || wasManagedByUs {
+                    activelyHiddenJournalKeys.formUnion(trackingKeys)
+                    allSeenTrackingKeys.formUnion(trackingKeys)
                     for key in trackingKeys {
-                        appliedStatesByKeyLower[key] = false
+                        if updatedJournal[key] == nil || updatedJournal[key] == false {
+                            updatedJournal[key] = true
+                        }
+                    }
+                    if currentAllowed != false {
+                        entry["isAllowed"] = false
+                        entries[idx] = entry
+                        changedBundleIDs.formUnion(matchedHidden)
+                        for key in trackingKeys {
+                            appliedStatesByKeyLower[key] = false
+                        }
                     }
                 }
             } else if !matchedForceAllow.isEmpty || !matchedAlwaysShown.isEmpty {
-                let forcedKeys = matchedForceAllow.union(matchedAlwaysShown)
-                if currentAllowed != true {
-                    entry["isAllowed"] = true
-                    entries[idx] = entry
-                    changedBundleIDs.formUnion(forcedKeys)
-                    let stateKeys = entryBundles.union(entryPathKeys)
-                    for key in (stateKeys.isEmpty ? forcedKeys : stateKeys) {
-                        appliedStatesByKeyLower[key] = true
+                let wasManagedByUs = !journalKeysForEntry.isEmpty
+                let shouldForceAllow = !matchedForceAllow.isEmpty || wasManagedByUs
+                if shouldForceAllow {
+                    let forcedKeys = matchedForceAllow.union(matchedAlwaysShown)
+                    if currentAllowed != true {
+                        entry["isAllowed"] = true
+                        entries[idx] = entry
+                        changedBundleIDs.formUnion(forcedKeys)
+                        let stateKeys = entryBundles.union(entryPathKeys)
+                        for key in (stateKeys.isEmpty ? forcedKeys : stateKeys) {
+                            appliedStatesByKeyLower[key] = true
+                        }
                     }
-                }
-                if !preserveJournalKeysForRestored {
-                    keysToRemoveFromJournal.formUnion(journalKeysForEntry)
+                    if !preserveJournalKeysForRestored {
+                        keysToRemoveFromJournal.formUnion(journalKeysForEntry)
+                    }
                 }
             } else if !journalKeysForEntry.isEmpty {
                 // Previously hidden by Douhua Bar, now no longer hidden -> restore original `isAllowed` value.

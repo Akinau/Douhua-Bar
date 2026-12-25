@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# LOCAL DEVELOPMENT ONLY:
+# This script creates a self-signed certificate strictly for persisting TCC permissions
+# (Accessibility / Screen Recording) across local dev rebuilds on your own machine.
+# NEVER use it for public releases or automated CI DMG builds.
+if [[ "${DOUHUABAR_PUBLIC_RELEASE:-0}" == "1" ]]; then
+    echo "✘ Refusing to run setup_signing_cert.sh when DOUHUABAR_PUBLIC_RELEASE=1." >&2
+    exit 1
+fi
+
 CERT_NAME="Douhua Bar Local Dev"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 

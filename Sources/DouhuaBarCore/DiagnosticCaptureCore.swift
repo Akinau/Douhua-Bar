@@ -82,6 +82,15 @@ public struct DiagnosticCaptureStatus: Equatable, Sendable {
 }
 
 public enum DiagnosticPrivacyRedactor {
+    private static func fnv1a32Hex(_ string: String) -> String {
+        var hash: UInt32 = 2166136261
+        for byte in string.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 16777619
+        }
+        return String(format: "%08x", hash)
+    }
+
     public static func redactPaths(
         in text: String,
         homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
@@ -106,6 +115,41 @@ public enum DiagnosticPrivacyRedactor {
         return result
     }
 
+    public static func redactMenuText(
+        _ text: String,
+        includeRaw: Bool = false,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        userName: String = NSUserName()
+    ) -> String {
+        guard !text.isEmpty else { return text }
+        if includeRaw {
+            return redactPaths(in: text, homePath: homePath, userName: userName)
+        }
+        return "<redacted len=\(text.count) hash=\(fnv1a32Hex(text))>"
+    }
+
+    public static func redactCanonicalID(
+        _ canonicalID: String,
+        includeRaw: Bool = false,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        userName: String = NSUserName()
+    ) -> String {
+        guard !canonicalID.isEmpty else { return canonicalID }
+        if includeRaw {
+            return redactPaths(in: canonicalID, homePath: homePath, userName: userName)
+        }
+        guard let range = canonicalID.range(of: "::") else {
+            return redactPaths(in: canonicalID, homePath: homePath, userName: userName)
+        }
+        let bundlePrefix = redactPaths(
+            in: String(canonicalID[..<range.lowerBound]),
+            homePath: homePath,
+            userName: userName
+        )
+        let suffix = String(canonicalID[range.upperBound...])
+        return "\(bundlePrefix)::hash:\(fnv1a32Hex(suffix))"
+    }
+
     public static func redactDictionary(
         _ dict: [String: String],
         homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
@@ -122,6 +166,7 @@ public enum DiagnosticPrivacyRedactor {
 
     public static func sanitizedSettings(
         _ settings: DouhuaBarSettings,
+        includeRawMenuTitles: Bool = false,
         homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
         userName: String = NSUserName()
     ) -> DouhuaBarSettings {
@@ -131,6 +176,42 @@ public enum DiagnosticPrivacyRedactor {
             homePath: homePath,
             userName: userName
         )
+        if !includeRawMenuTitles {
+            copy.profiles = copy.profiles.map { profile in
+                var p = profile
+                var redactedSections: [String: MenuBarSection] = [:]
+                for key in p.itemSections.keys.sorted() {
+                    let rKey = redactCanonicalID(key, includeRaw: false, homePath: homePath, userName: userName)
+                    if let sec = p.itemSections[key] {
+                        redactedSections[rKey] = sec
+                    }
+                }
+                p.itemSections = redactedSections
+                p.itemOrder = p.itemOrder.map {
+                    redactCanonicalID($0, includeRaw: false, homePath: homePath, userName: userName)
+                }
+                p.groups = p.groups.map { group in
+                    var g = group
+                    g.name = redactMenuText(g.name, includeRaw: false, homePath: homePath, userName: userName)
+                    g.canonicalIDs = g.canonicalIDs.map {
+                        redactCanonicalID($0, includeRaw: false, homePath: homePath, userName: userName)
+                    }
+                    return g
+                }
+                return p
+            }
+            copy.showForUpdates.watchedCanonicalIDs = Set(
+                copy.showForUpdates.watchedCanonicalIDs.map {
+                    redactCanonicalID($0, includeRaw: false, homePath: homePath, userName: userName)
+                }
+            )
+            var redactedCounts: [String: Int] = [:]
+            for key in copy.itemClickCounts.keys.sorted() {
+                let rKey = redactCanonicalID(key, includeRaw: false, homePath: homePath, userName: userName)
+                redactedCounts[rKey, default: 0] += copy.itemClickCounts[key] ?? 0
+            }
+            copy.itemClickCounts = redactedCounts
+        }
         return copy
     }
 }
@@ -411,7 +492,12 @@ public final class DiagnosticRecorder: Sendable {
             lineData.append(0x0A) // '\n'
 
             let fm = FileManager.default
-            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try? fm.createDirectory(
+                at: dirURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dirURL.path)
 
             if let attrs = try? fm.attributesOfItem(atPath: traceURL.path),
                let size = attrs[.size] as? NSNumber,
@@ -420,10 +506,12 @@ public final class DiagnosticRecorder: Sendable {
                     try? fm.removeItem(at: prevURL)
                 }
                 try? fm.moveItem(at: traceURL, to: prevURL)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: prevURL.path)
             }
 
             if !fm.fileExists(atPath: traceURL.path) {
                 try? lineData.write(to: traceURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: traceURL.path)
                 return
             }
 
@@ -435,6 +523,7 @@ public final class DiagnosticRecorder: Sendable {
                 } catch {
                     try? handle.close()
                 }
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: traceURL.path)
             }
         }
     }

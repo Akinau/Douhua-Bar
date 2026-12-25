@@ -57,7 +57,7 @@ final class NativeAssessmentHidingService {
     private var controlCenterWatchTask: Task<Void, Never>?
     private var sawClickInsideControlCenterPopover: Bool = false
     private var isWatchingControlCenterPopover: Bool = false
-    private var activeVisibilityCovers: [UUID: (window: NSWindow, watchdog: Task<Void, Never>)] = [:]
+    private var activeVisibilityCovers: [UUID: (windows: [NSWindow], watchdog: Task<Void, Never>)] = [:]
 
     var activeTemporaryRevealBundles: Set<String> {
         Set(temporaryRevealLeases.values)
@@ -631,77 +631,83 @@ final class NativeAssessmentHidingService {
 
     func beginVisibilityCover(maxDurationSeconds: Double = 1.6) async -> UUID? {
         guard CGPreflightScreenCaptureAccess(),
-              let screen = NSScreen.main ?? NSScreen.screens.first else {
+              !NSScreen.screens.isEmpty else {
             return nil
         }
-        let stripH = screen.auxiliaryTopRightArea?.height
-            ?? max(28.0, NSStatusBar.system.thickness + 4.0)
-        let stripW = screen.frame.width
-        guard stripW > 100, stripH > 16 else { return nil }
-
-        let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        let displayID = screenNumber.map { CGDirectDisplayID($0.uint32Value) } ?? CGMainDisplayID()
-        let scale = screen.backingScaleFactor
-
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            guard let display = shareable.displays.first(where: { $0.displayID == displayID })
-                ?? shareable.displays.first(where: { $0.frame.intersects(screen.frame) }) else {
-                return nil
-            }
-            let ownPID = ProcessInfo.processInfo.processIdentifier
             let excludedOwn = shareable.windows.filter { $0.owningApplication?.processID == ownPID }
+            var createdWindows: [NSWindow] = []
 
-            let filter = SCContentFilter(display: display, excludingWindows: excludedOwn)
-            let config = SCStreamConfiguration()
-            config.sourceRect = CGRect(x: 0, y: 0, width: stripW, height: stripH)
-            config.width = max(64, Int(stripW * scale))
-            config.height = max(16, Int(stripH * scale))
-            config.showsCursor = false
-            config.capturesAudio = false
+            for screen in NSScreen.screens {
+                let stripH = screen.auxiliaryTopRightArea?.height
+                    ?? max(28.0, NSStatusBar.system.thickness + 4.0)
+                let stripW = screen.frame.width
+                guard stripW > 100, stripH > 16 else { continue }
 
-            guard let cgImage = try? await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            ) else {
-                return nil
+                let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                let displayID = screenNumber.map { CGDirectDisplayID($0.uint32Value) } ?? CGMainDisplayID()
+                let scale = screen.backingScaleFactor
+
+                guard let display = shareable.displays.first(where: { $0.displayID == displayID })
+                    ?? shareable.displays.first(where: { $0.frame.intersects(screen.frame) }) else {
+                    continue
+                }
+
+                let filter = SCContentFilter(display: display, excludingWindows: excludedOwn)
+                let config = SCStreamConfiguration()
+                config.sourceRect = CGRect(x: 0, y: 0, width: stripW, height: stripH)
+                config.width = max(64, Int(stripW * scale))
+                config.height = max(16, Int(stripH * scale))
+                config.showsCursor = false
+                config.capturesAudio = false
+
+                guard let cgImage = try? await SCScreenshotManager.captureImage(
+                    contentFilter: filter,
+                    configuration: config
+                ) else {
+                    continue
+                }
+
+                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: stripW, height: stripH))
+                let rect = NSRect(
+                    x: screen.frame.minX,
+                    y: screen.frame.maxY - stripH,
+                    width: stripW,
+                    height: stripH
+                )
+                let coverWindow = NSWindow(
+                    contentRect: rect,
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                coverWindow.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+                coverWindow.isOpaque = false
+                coverWindow.backgroundColor = .clear
+                coverWindow.hasShadow = false
+                coverWindow.ignoresMouseEvents = true
+                coverWindow.sharingType = .none
+                coverWindow.tabbingMode = .disallowed
+                coverWindow.isRestorable = false
+                coverWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+
+                let imageView = NSImageView(frame: NSRect(origin: .zero, size: rect.size))
+                imageView.image = nsImage
+                imageView.imageScaling = .scaleAxesIndependently
+                coverWindow.contentView = imageView
+                coverWindow.orderFrontRegardless()
+                createdWindows.append(coverWindow)
             }
 
-            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: stripW, height: stripH))
-            let rect = NSRect(
-                x: screen.frame.minX,
-                y: screen.frame.maxY - stripH,
-                width: stripW,
-                height: stripH
-            )
-            let coverWindow = NSWindow(
-                contentRect: rect,
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            coverWindow.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-            coverWindow.isOpaque = false
-            coverWindow.backgroundColor = .clear
-            coverWindow.hasShadow = false
-            coverWindow.ignoresMouseEvents = true
-            coverWindow.sharingType = .none
-            coverWindow.tabbingMode = .disallowed
-            coverWindow.isRestorable = false
-            coverWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-
-            let imageView = NSImageView(frame: NSRect(origin: .zero, size: rect.size))
-            imageView.image = nsImage
-            imageView.imageScaling = .scaleAxesIndependently
-            coverWindow.contentView = imageView
-            coverWindow.orderFrontRegardless()
-
+            guard !createdWindows.isEmpty else { return nil }
             let token = UUID()
             let watchdog = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int64(max(0.3, maxDurationSeconds) * 1000.0)))
                 self?.endVisibilityCover(token)
             }
-            activeVisibilityCovers[token] = (coverWindow, watchdog)
+            activeVisibilityCovers[token] = (createdWindows, watchdog)
             return token
         } catch {
             return nil
@@ -713,13 +719,17 @@ final class NativeAssessmentHidingService {
             return
         }
         entry.watchdog.cancel()
-        entry.window.orderOut(nil)
+        for window in entry.windows {
+            window.orderOut(nil)
+        }
     }
 
     private func removeAllVisibilityCovers() {
         for (_, entry) in activeVisibilityCovers {
             entry.watchdog.cancel()
-            entry.window.orderOut(nil)
+            for window in entry.windows {
+                window.orderOut(nil)
+            }
         }
         activeVisibilityCovers.removeAll()
     }
@@ -737,7 +747,9 @@ final class NativeAssessmentHidingService {
     }
 
     private static func postNotificationCenterShortcut() {
-        let (keyCode, flags) = configuredNotificationCenterShortcut()
+        guard let (keyCode, flags) = configuredNotificationCenterShortcut() else {
+            return
+        }
         guard let src = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
@@ -749,23 +761,26 @@ final class NativeAssessmentHidingService {
         up.post(tap: .cghidEventTap)
     }
 
-    private static func configuredNotificationCenterShortcut() -> (CGKeyCode, CGEventFlags) {
+    private static func configuredNotificationCenterShortcut() -> (CGKeyCode, CGEventFlags)? {
         if let hotkeys = CFPreferencesCopyValue(
             "AppleSymbolicHotKeys" as CFString,
             "com.apple.symbolichotkeys" as CFString,
             kCFPreferencesCurrentUser,
             kCFPreferencesAnyHost
         ) as? [String: Any],
-           let ncEntry = hotkeys["163"] as? [String: Any],
-           (ncEntry["enabled"] as? Bool) == true,
-           let value = ncEntry["value"] as? [String: Any],
-           let params = value["parameters"] as? [NSNumber],
-           params.count >= 3 {
-            let keyCode = CGKeyCode(truncating: params[1])
-            let rawModifiers = UInt64(truncating: params[2])
-            let flags = CGEventFlags(rawValue: rawModifiers)
-            if keyCode > 0 && keyCode < 256 {
-                return (keyCode, flags)
+           let ncEntry = hotkeys["163"] as? [String: Any] {
+            guard (ncEntry["enabled"] as? Bool) == true else {
+                return nil
+            }
+            if let value = ncEntry["value"] as? [String: Any],
+               let params = value["parameters"] as? [NSNumber],
+               params.count >= 3 {
+                let keyCode = CGKeyCode(truncating: params[1])
+                let rawModifiers = UInt64(truncating: params[2])
+                let flags = CGEventFlags(rawValue: rawModifiers)
+                if keyCode > 0 && keyCode < 256 {
+                    return (keyCode, flags)
+                }
             }
         }
         // macOS default Notification Center shortcut: Fn+N (`0x2d` + `.maskSecondaryFn`).

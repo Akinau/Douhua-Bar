@@ -6,8 +6,8 @@ import DouhuaBarCore
 final class MenuBarAppearanceOverlayController {
     private struct OverlayUpdateSignature: Equatable {
         let styling: MenuBarStylingConfig
-        let visibleRightGroupMinX: Int?
-        let leftAppMenuMaxX: Int?
+        let perScreenRightMinX: [CGDirectDisplayID: Int]
+        let perScreenLeftMaxX: [CGDirectDisplayID: Int]
         let screenFrames: [CGRect]
     }
 
@@ -17,7 +17,7 @@ final class MenuBarAppearanceOverlayController {
 
     func update(
         styling: MenuBarStylingConfig,
-        visibleRightGroupMinX: Double?,
+        visibleRightItemFrames: [CGRect],
         leftAppMenuMaxX: Double?
     ) {
         guard styling.isEnabled, styling.style != .none else {
@@ -26,10 +26,33 @@ final class MenuBarAppearanceOverlayController {
         }
 
         let activeScreens = NSScreen.screens
+        var perScreenRightMinX: [CGDirectDisplayID: Int] = [:]
+        var perScreenLeftMaxX: [CGDirectDisplayID: Int] = [:]
+        var screenRightValues: [CGDirectDisplayID: Double] = [:]
+        var screenLeftValues: [CGDirectDisplayID: Double] = [:]
+
+        for screen in activeScreens {
+            guard let id = displayID(for: screen) else { continue }
+            let minX = visibleRightItemFrames
+                .filter { $0.midX >= screen.frame.minX && $0.midX <= screen.frame.maxX }
+                .map { Double($0.minX) }
+                .min()
+            if let minX {
+                screenRightValues[id] = minX
+                perScreenRightMinX[id] = Int(minX.rounded())
+            }
+            if let appMax = leftAppMenuMaxX,
+               appMax >= Double(screen.frame.minX),
+               appMax <= Double(screen.frame.maxX) {
+                screenLeftValues[id] = appMax
+                perScreenLeftMaxX[id] = Int(appMax.rounded())
+            }
+        }
+
         let signature = OverlayUpdateSignature(
             styling: styling,
-            visibleRightGroupMinX: visibleRightGroupMinX.map { Int($0.rounded()) },
-            leftAppMenuMaxX: leftAppMenuMaxX.map { Int($0.rounded()) },
+            perScreenRightMinX: perScreenRightMinX,
+            perScreenLeftMaxX: perScreenLeftMaxX,
             screenFrames: activeScreens.map(\.frame)
         )
         if lastSignature == signature, !panelsByDisplayID.isEmpty {
@@ -62,12 +85,12 @@ final class MenuBarAppearanceOverlayController {
             let leftPillRect = computeLeftPill(
                 screen: screen,
                 barHeight: menuBarHeight,
-                leftAppMenuMaxX: leftAppMenuMaxX
+                leftAppMenuMaxX: screenLeftValues[displayID]
             )
             let rightPillRect = computeRightPill(
                 screen: screen,
                 barHeight: menuBarHeight,
-                visibleRightGroupMinX: visibleRightGroupMinX
+                visibleRightGroupMinX: screenRightValues[displayID]
             )
 
             let view = MenuBarOverlayStripView(

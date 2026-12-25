@@ -303,8 +303,15 @@ final class FloatingBarController {
             return event
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self, let panel = self.panel, panel.isVisible else { return event }
+            if let keyWin = NSApp.keyWindow, keyWin !== panel {
+                return event
+            }
+            if let evWin = event.window, evWin !== panel {
+                return event
+            }
             if event.keyCode == 53 {
-                self?.dismissCleanly()
+                self.dismissCleanly()
                 return nil
             }
             return event
@@ -783,6 +790,7 @@ private struct FloatingBarTileInteractionOverlay: NSViewRepresentable {
             }
             guard let item, let l10n else { return nil }
             let menu = NSMenu()
+            menu.autoenablesItems = false
             let triggerItem = NSMenuItem(title: l10n.triggerMenuAction, action: #selector(handleTriggerMenu(_:)), keyEquivalent: "")
             triggerItem.target = self
             menu.addItem(triggerItem)
@@ -888,6 +896,7 @@ private struct FloatingQuickHideMenuButton: NSViewRepresentable {
             guard let appState else { return }
             let l10n = appState.l10n
             let menu = NSMenu()
+            menu.autoenablesItems = false
 
             let header = NSMenuItem(title: l10n.quickHideMenuHeader, action: nil, keyEquivalent: "")
             header.isEnabled = false
