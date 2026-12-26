@@ -245,24 +245,33 @@ extension AppState {
     }
 
     nonisolated static func isFocusPopoverWindowVisible() -> Bool {
-        var ccPIDs = Set<Int32>()
-        for bid in ["com.apple.controlcenter", "com.apple.MenuBarAgent", "com.apple.Focus"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
-                ccPIDs.insert(app.processIdentifier)
-            }
-        }
+        let ccPIDs = RunningAppCache.pids(forBundleIDs: [
+            "com.apple.controlcenter",
+            "com.apple.MenuBarAgent",
+            "com.apple.Focus"
+        ])
         guard !ccPIDs.isEmpty,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
+        let displayFrames = ScreenMenuBarBounds.activeDisplayQuartzFrames()
         for win in list {
             guard let pid = win[kCGWindowOwnerPID as String] as? Int32,
                   ccPIDs.contains(pid),
                   let dict = win[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary),
                   bounds.width >= 100,
-                  bounds.height >= 70,
-                  bounds.minY >= 20 else {
+                  bounds.height >= 70 else {
+                continue
+            }
+            let matchedDisplay = displayFrames.first { d in
+                d.minX - 24.0 <= bounds.midX
+                    && bounds.midX <= d.maxX + 24.0
+                    && d.minY - 20.0 <= bounds.minY
+                    && bounds.minY <= d.maxY
+            }
+            let localMinY = matchedDisplay.map { bounds.minY - $0.minY } ?? bounds.minY
+            guard localMinY >= 14.0 && localMinY <= 220.0 else {
                 continue
             }
             return true

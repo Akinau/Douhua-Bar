@@ -23,12 +23,36 @@ final class SystemMenuBarPreferencesService {
     nonisolated(unsafe) private var activeScopedURL: URL?
     nonisolated(unsafe) private var hasStartedSecurityScope: Bool = false
     private var didAttemptBookmarkResolution: Bool = false
+    private var cachedUnbookmarkedReadableURL: (url: URL?, checkedAt: TimeInterval)?
+    private let unbookmarkedProbeTTL: TimeInterval = 4.0
+    private static let multiSlotSuffixRegex = try? NSRegularExpression(pattern: #"#(?:slot|win|inst)\d+$"#)
 
     private var activeNudgeTask: Task<Void, Never>?
     private var needsFollowUpNudge: Bool = false
     private var cachedPreferredPositions: [String: Double] = [:]
     private var cachedMenuBarPlistModDate: Date?
     private var cachedMenuBarPlistSize: Int?
+
+    func invalidateReadabilityProbeCache() {
+        cachedUnbookmarkedReadableURL = nil
+    }
+
+    private func cachedDirectReadablePlistURL() -> URL? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedUnbookmarkedReadableURL, now - cached.checkedAt < unbookmarkedProbeTTL {
+            return cached.url
+        }
+        let resolved: URL?
+        if Self.canActuallyOpenForReading(macOS27MenuBarPlistURL) {
+            resolved = macOS27MenuBarPlistURL
+        } else if Self.canActuallyOpenForReading(legacyMenuBarPlistURL) {
+            resolved = legacyMenuBarPlistURL
+        } else {
+            resolved = nil
+        }
+        cachedUnbookmarkedReadableURL = (resolved, now)
+        return resolved
+    }
 
     func invalidatePreferredPositionsCache() {
         cachedMenuBarPlistModDate = nil
@@ -85,8 +109,7 @@ final class SystemMenuBarPreferencesService {
         if resolveSessionBookmarkURL() != nil {
             return true
         }
-        return Self.canActuallyOpenForReading(macOS27MenuBarPlistURL)
-            || Self.canActuallyOpenForReading(legacyMenuBarPlistURL)
+        return cachedDirectReadablePlistURL() != nil
     }
 
     func openSystemMenuBarSettings() {
@@ -150,6 +173,7 @@ final class SystemMenuBarPreferencesService {
             self.activeScopedURL = nil
             self.hasStartedSecurityScope = false
             self.didAttemptBookmarkResolution = false
+            self.invalidateReadabilityProbeCache()
 
             let started = url.startAccessingSecurityScopedResource()
             if let bookmark = try? url.bookmarkData(
@@ -230,11 +254,8 @@ final class SystemMenuBarPreferencesService {
         if let scoped = resolveSessionBookmarkURL() {
             return try body(scoped)
         }
-        if Self.canActuallyOpenForReading(macOS27MenuBarPlistURL) {
-            return try body(macOS27MenuBarPlistURL)
-        }
-        if Self.canActuallyOpenForReading(legacyMenuBarPlistURL) {
-            return try body(legacyMenuBarPlistURL)
+        if let direct = cachedDirectReadablePlistURL() {
+            return try body(direct)
         }
         return nil
     }
@@ -269,11 +290,13 @@ final class SystemMenuBarPreferencesService {
         ]
 
         for module in knownSystemModules {
-            let visibleKey = "NSStatusItem Visible \(module.key)"
-            let isVisible = (prefsDict[visibleKey] as? Bool)
-                ?? (CFPreferencesCopyAppValue(visibleKey as CFString, "com.apple.controlcenter" as CFString) as? Bool)
             let canonicalKey = aliasMap[module.key] ?? module.key
-            if let isVisible, !isVisible, seenCanonicalKeys.insert(canonicalKey).inserted {
+            let isVisible = isControlCenterModuleVisibleInMenuBar(
+                moduleKey: module.key,
+                canonicalKey: canonicalKey,
+                diskPrefs: prefsDict
+            )
+            if !isVisible, seenCanonicalKeys.insert(canonicalKey).inserted {
                 result.append(
                     DisabledSystemItemInfo(
                         moduleKey: canonicalKey,
@@ -285,6 +308,216 @@ final class SystemMenuBarPreferencesService {
         }
 
         return result
+    }
+
+    private let systemModuleJournalDefaultsKey = "DouhuaBar.SystemModuleVisibilityJournal"
+    private let systemModuleJournalV2DefaultsKey = "DouhuaBar.SystemModuleVisibilityJournalV2"
+
+    private struct SystemModuleJournalEntry: Codable {
+        var currentHostInt: Int?
+        var anyHostVisible: Bool?
+        var anyHostVisibleCC: Bool?
+    }
+
+    private func readBoolPreference(key: String, domain: CFString, diskPrefs: [String: Any]? = nil) -> Bool? {
+        if let raw = diskPrefs?[key] {
+            if let b = raw as? Bool { return b }
+            if let n = raw as? NSNumber { return n.boolValue }
+        }
+        if let live = CFPreferencesCopyAppValue(key as CFString, domain) {
+            if let b = live as? Bool { return b }
+            if let n = live as? NSNumber { return n.boolValue }
+        }
+        return nil
+    }
+
+    private func readCurrentHostIntPreference(moduleKey: String) -> Int? {
+        let ccDomain = "com.apple.controlcenter" as CFString
+        if let num = CFPreferencesCopyValue(
+            moduleKey as CFString,
+            ccDomain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        ) as? NSNumber,
+           CFGetTypeID(num) != CFBooleanGetTypeID() {
+            return num.intValue
+        }
+        return nil
+    }
+
+    private func isControlCenterModuleVisibleInMenuBar(
+        moduleKey: String,
+        canonicalKey: String? = nil,
+        diskPrefs: [String: Any]? = nil
+    ) -> Bool {
+        let ccDomain = "com.apple.controlcenter" as CFString
+        let hostInt = readCurrentHostIntPreference(moduleKey: moduleKey)
+            ?? canonicalKey.flatMap { readCurrentHostIntPreference(moduleKey: $0) }
+        if let hostInt, (hostInt & 8) != 0 {
+            return false
+        }
+        let visibleKey = "NSStatusItem Visible \(moduleKey)"
+        let boolPref = readBoolPreference(key: visibleKey, domain: ccDomain, diskPrefs: diskPrefs)
+            ?? canonicalKey.flatMap { readBoolPreference(key: "NSStatusItem Visible \($0)", domain: ccDomain, diskPrefs: diskPrefs) }
+        if let boolPref {
+            if !boolPref { return false }
+            return true
+        }
+        if let hostInt {
+            let effKey = canonicalKey ?? moduleKey
+            return hostInt == 18 || hostInt == 16 || (effKey == "FocusModes" && hostInt == 2)
+        }
+        return true
+    }
+
+    private func loadSystemModuleJournalV2() -> [String: SystemModuleJournalEntry] {
+        guard let data = UserDefaults.standard.data(forKey: systemModuleJournalV2DefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: SystemModuleJournalEntry].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveSystemModuleJournalV2(_ journal: [String: SystemModuleJournalEntry]) {
+        if journal.isEmpty {
+            UserDefaults.standard.removeObject(forKey: systemModuleJournalV2DefaultsKey)
+        } else if let encoded = try? JSONEncoder().encode(journal) {
+            UserDefaults.standard.set(encoded, forKey: systemModuleJournalV2DefaultsKey)
+        }
+    }
+
+    /// Lists core macOS Control Center status modules and their current top-bar visibility state.
+    func readAllKnownSystemModules() -> [(info: DisabledSystemItemInfo, isVisible: Bool)] {
+        let managedKeys: [(key: String, symbol: String)] = [
+            ("WiFi", "wifi"),
+            ("Bluetooth", "wave.3.right.circle"),
+            ("Battery", "battery.75percent"),
+            ("Sound", "speaker.wave.2.fill"),
+            ("FocusModes", "moon.fill"),
+            ("ScreenMirroring", "airplayvideo"),
+            ("KeyboardBrightness", "light.max"),
+            ("StageManager", "squares.leading.rectangle"),
+            ("UserSwitcher", "person.crop.circle"),
+            ("NowPlaying", "play.circle.fill"),
+            ("Display", "sun.max.fill"),
+            ("AccessibilityShortcuts", "accessibility")
+        ]
+        return managedKeys.map { mod in
+            (
+                info: DisabledSystemItemInfo(moduleKey: mod.key, sfSymbolName: mod.symbol, localizedKey: mod.key),
+                isVisible: isControlCenterModuleVisibleInMenuBar(moduleKey: mod.key)
+            )
+        }
+    }
+
+    /// Toggles visibility of a native `com.apple.controlcenter` status module across both `anyHost` booleans
+    /// and macOS 27 `currentHost` integer masks, with full rollback journal logging.
+    @discardableResult
+    func setSystemModuleVisibility(moduleKey: String, isVisible: Bool) -> Bool {
+        let visibleKey = "NSStatusItem Visible \(moduleKey)"
+        let visibleCCKey = "NSStatusItem VisibleCC \(moduleKey)"
+        let ccDomain = "com.apple.controlcenter" as CFString
+        var journalV2 = loadSystemModuleJournalV2()
+        if journalV2[moduleKey] == nil {
+            journalV2[moduleKey] = SystemModuleJournalEntry(
+                currentHostInt: readCurrentHostIntPreference(moduleKey: moduleKey),
+                anyHostVisible: readBoolPreference(key: visibleKey, domain: ccDomain),
+                anyHostVisibleCC: readBoolPreference(key: visibleCCKey, domain: ccDomain)
+            )
+            saveSystemModuleJournalV2(journalV2)
+        }
+        CFPreferencesSetValue(
+            visibleKey as CFString,
+            isVisible as CFBoolean,
+            ccDomain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        CFPreferencesSetValue(
+            visibleCCKey as CFString,
+            isVisible as CFBoolean,
+            ccDomain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        CFPreferencesSetValue(
+            moduleKey as CFString,
+            NSNumber(value: isVisible ? 18 : 24),
+            ccDomain,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        )
+        let okAny = CFPreferencesSynchronize(ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        let okHost = CFPreferencesSynchronize(ccDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        requestTrailingPositionsNudgeForLiveVisibilityRefresh()
+        return okAny && okHost
+    }
+
+    /// Restores every Control Center system module previously modified by Douhua Bar.
+    func restoreJournaledSystemModules() {
+        let ccDomain = "com.apple.controlcenter" as CFString
+        let journalV2 = loadSystemModuleJournalV2()
+        var restoredAny = false
+
+        if !journalV2.isEmpty {
+            for (moduleKey, entry) in journalV2 {
+                let visibleKey = "NSStatusItem Visible \(moduleKey)" as CFString
+                let visibleCCKey = "NSStatusItem VisibleCC \(moduleKey)" as CFString
+                let hostKey = moduleKey as CFString
+
+                if let origVis = entry.anyHostVisible {
+                    CFPreferencesSetValue(visibleKey, origVis as CFBoolean, ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                } else {
+                    CFPreferencesSetValue(visibleKey, nil, ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                }
+                if let origVisCC = entry.anyHostVisibleCC {
+                    CFPreferencesSetValue(visibleCCKey, origVisCC as CFBoolean, ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                } else {
+                    CFPreferencesSetValue(visibleCCKey, nil, ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                }
+                if let origHost = entry.currentHostInt {
+                    CFPreferencesSetValue(hostKey, NSNumber(value: origHost), ccDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+                } else {
+                    CFPreferencesSetValue(hostKey, nil, ccDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+                }
+            }
+            saveSystemModuleJournalV2([:])
+            restoredAny = true
+        }
+
+        if let legacyJournal = UserDefaults.standard.dictionary(forKey: systemModuleJournalDefaultsKey) as? [String: Bool],
+           !legacyJournal.isEmpty {
+            for (moduleKey, originalVisible) in legacyJournal where journalV2[moduleKey] == nil {
+                CFPreferencesSetValue(
+                    "NSStatusItem Visible \(moduleKey)" as CFString,
+                    originalVisible as CFBoolean,
+                    ccDomain,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+                CFPreferencesSetValue(
+                    "NSStatusItem VisibleCC \(moduleKey)" as CFString,
+                    originalVisible as CFBoolean,
+                    ccDomain,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesAnyHost
+                )
+                CFPreferencesSetValue(
+                    moduleKey as CFString,
+                    NSNumber(value: originalVisible ? 18 : 24),
+                    ccDomain,
+                    kCFPreferencesCurrentUser,
+                    kCFPreferencesCurrentHost
+                )
+                restoredAny = true
+            }
+            UserDefaults.standard.removeObject(forKey: systemModuleJournalDefaultsKey)
+        }
+
+        guard restoredAny else { return }
+        CFPreferencesSynchronize(ccDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        CFPreferencesSynchronize(ccDomain, kCFPreferencesCurrentUser, kCFPreferencesCurrentHost)
+        requestTrailingPositionsNudgeForLiveVisibilityRefresh()
     }
 
     /// Reads TrailingItemPreferredPositions directly from bookmarked com.apple.MenuBar.plist (cached by mtime/size),
@@ -348,9 +581,10 @@ final class SystemMenuBarPreferencesService {
     /// Updates TrailingItemPreferredPositions via CFPreferencesSetValue + CFPreferencesSynchronize so MenuBarAgent picks up changes live.
     @discardableResult
     func syncDividerPreferredPositionsToPlist(
-        mainOffset: Double = 100.0,
-        hiddenOffset: Double = 124.0,
-        alwaysOffset: Double = 220.0
+        mainOffset: Double = 220.0,
+        hiddenOffset: Double = 248.0,
+        alwaysOffset: Double = 420.0,
+        overwriteExistingMainPosition: Bool = false
     ) -> Bool {
         defer { invalidatePreferredPositionsCache() }
         let result: Bool? = withBookmarkedPlistURL { url in
@@ -369,6 +603,16 @@ final class SystemMenuBarPreferencesService {
             }
 
             let myBundle = (Bundle.main.bundleIdentifier ?? "com.douhuabar.app").lowercased()
+            func existingValue(autosave: String) -> Double? {
+                let targetCanonical = "status:\(myBundle)::\(autosave.lowercased())"
+                guard let existingKey = positions.keys.first(where: {
+                    $0.lowercased() == targetCanonical || $0.lowercased() == "\(myBundle):\(autosave.lowercased())"
+                }),
+                      let num = positions[existingKey] as? NSNumber else {
+                    return nil
+                }
+                return num.doubleValue
+            }
             func upsertKey(autosave: String, value: Double) {
                 let targetCanonical = "status:\(myBundle)::\(autosave.lowercased())"
                 if let existingKey = positions.keys.first(where: {
@@ -380,9 +624,16 @@ final class SystemMenuBarPreferencesService {
                 }
             }
 
-            upsertKey(autosave: "DouhuaBar.MainToggle", value: mainOffset)
-            upsertKey(autosave: "DouhuaBar.HiddenDivider", value: hiddenOffset)
-            upsertKey(autosave: "DouhuaBar.AlwaysHiddenDivider", value: alwaysOffset)
+            let defaultsMain = UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position DouhuaBar.MainToggle") as? Double
+            let resolvedMainOffset = overwriteExistingMainPosition
+                ? mainOffset
+                : (existingValue(autosave: "DouhuaBar.MainToggle") ?? defaultsMain ?? mainOffset)
+            let resolvedHiddenOffset = max(hiddenOffset, resolvedMainOffset + 24.0)
+            let resolvedAlwaysOffset = max(alwaysOffset, resolvedHiddenOffset + 96.0)
+
+            upsertKey(autosave: "DouhuaBar.MainToggle", value: resolvedMainOffset)
+            upsertKey(autosave: "DouhuaBar.HiddenDivider", value: resolvedHiddenOffset)
+            upsertKey(autosave: "DouhuaBar.AlwaysHiddenDivider", value: resolvedAlwaysOffset)
 
             CFPreferencesSetValue(
                 "TrailingItemPreferredPositions" as CFString,
@@ -442,7 +693,14 @@ final class SystemMenuBarPreferencesService {
             } else if matchingKeys.count > 1 {
                 let rawHintTokens = [axIdentifier, itemTitle]
                     .map { raw -> String in
-                        raw.replacingOccurrences(of: #"#(?:slot|win|inst)\d+$"#, with: "", options: .regularExpression)
+                        let stripped: String
+                        if let regex = Self.multiSlotSuffixRegex {
+                            let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+                            stripped = regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "")
+                        } else {
+                            stripped = raw
+                        }
+                        return stripped
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                             .lowercased()
                     }

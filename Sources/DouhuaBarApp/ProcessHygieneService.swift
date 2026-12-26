@@ -120,6 +120,12 @@ final class ProcessHygieneService {
         return didTerminateAny
     }
 
+    private static let machTimebase: mach_timebase_info_data_t = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return tb
+    }()
+
     private func readRusage(pid: Int32) -> (memoryMB: Double, cpuSeconds: Double) {
         var info = rusage_info_v4()
         let ret = withUnsafeMutablePointer(to: &info) { ptr in
@@ -129,9 +135,8 @@ final class ProcessHygieneService {
         }
         guard ret == 0 else { return (0, 0) }
         let memMB = Double(info.ri_phys_footprint) / (1024.0 * 1024.0)
-        // Convert Mach absolute time units approximately to seconds using timebase.
-        var tb = mach_timebase_info_data_t()
-        mach_timebase_info(&tb)
+        // Convert Mach absolute time units approximately to seconds using cached timebase.
+        let tb = Self.machTimebase
         let totalTicks = info.ri_user_time + info.ri_system_time
         let nanos = Double(totalTicks) * Double(tb.numer) / Double(max(1, tb.denom))
         return (memMB, nanos / 1_000_000_000.0)

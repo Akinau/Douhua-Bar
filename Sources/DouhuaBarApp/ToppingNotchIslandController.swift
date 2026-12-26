@@ -23,6 +23,8 @@ final class ToppingNotchIslandController {
     private var outsideLocalMonitor: Any?
     private var bannerDismissTask: Task<Void, Never>?
     private var delayedRefreshTask: Task<Void, Never>?
+    private var appliedTheme: FloatingBarTheme?
+    private var appliedTintHex: String?
     nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
 
     init(appState: AppState) {
@@ -57,9 +59,29 @@ final class ToppingNotchIslandController {
             createPanel(appState: appState)
             layoutPanel(animated: false)
             panel?.orderFrontRegardless()
-        } else if panel?.isVisible != true {
-            layoutPanel(animated: false)
-            panel?.orderFrontRegardless()
+        } else {
+            refreshGlassSurfaceIfNeeded(appState: appState)
+            if panel?.isVisible != true {
+                layoutPanel(animated: false)
+                panel?.orderFrontRegardless()
+            }
+        }
+    }
+
+    private func refreshGlassSurfaceIfNeeded(appState: AppState) {
+        guard let contentView = panel?.contentView else { return }
+        let theme = appState.settings.floatingBarTheme
+        let tintHex = appState.settings.floatingBarTintHex
+        guard appliedTheme != theme || appliedTintHex != tintHex else { return }
+        let targetRadius: CGFloat = uiState.isExpanded ? 22 : (uiState.liveBanner != nil ? 20 : 15)
+        if LiquidGlassContainerFactory.updateBackgroundViewIfPossible(
+            contentView,
+            theme: theme,
+            tintHex: tintHex,
+            cornerRadius: targetRadius
+        ) {
+            appliedTheme = theme
+            appliedTintHex = tintHex
         }
     }
 
@@ -70,9 +92,13 @@ final class ToppingNotchIslandController {
         delayedRefreshTask = nil
         appState?.toppingsService.setToppingsUIVisible(false, source: "notchIsland")
         removeOutsideMonitors()
+        AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
         panel?.orderOut(nil)
+        AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
         panel?.contentView = nil
         panel = nil
+        appliedTheme = nil
+        appliedTintHex = nil
         uiState.isExpanded = false
         uiState.liveBanner = nil
     }
@@ -109,6 +135,19 @@ final class ToppingNotchIslandController {
         }
     }
 
+    func dismissLiveBanner(matchingID id: String? = nil) {
+        guard let current = uiState.liveBanner else { return }
+        if let id, current.id != id { return }
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        uiState.liveBanner = nil
+        if let appState, !appState.settings.showNotchIsland, !uiState.isExpanded {
+            destroy()
+        } else if !uiState.isExpanded {
+            layoutPanel(animated: true)
+        }
+    }
+
     func setExpanded(_ expanded: Bool) {
         guard uiState.isExpanded != expanded, let appState else { return }
         uiState.isExpanded = expanded
@@ -127,6 +166,7 @@ final class ToppingNotchIslandController {
         } else {
             delayedRefreshTask?.cancel()
             removeOutsideMonitors()
+            AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
             if !appState.settings.showNotchIsland, uiState.liveBanner == nil {
                 destroy()
                 return
@@ -226,13 +266,17 @@ final class ToppingNotchIslandController {
         let hosting = NSHostingView(rootView: view)
         hosting.sizingOptions = []
 
+        let theme = appState.settings.floatingBarTheme
+        let tintHex = appState.settings.floatingBarTintHex
         let glassContainer = LiquidGlassContainerFactory.makeBackgroundView(
-            theme: .liquidGlassRegular,
-            tintHex: appState.settings.floatingBarTintHex,
+            theme: theme,
+            tintHex: tintHex,
             cornerRadius: 15,
             contentView: hosting
         )
         p.contentView = glassContainer
+        appliedTheme = theme
+        appliedTintHex = tintHex
         self.panel = p
     }
 

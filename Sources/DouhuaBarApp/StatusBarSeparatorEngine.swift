@@ -16,8 +16,11 @@ final class StatusBarSeparatorEngine: NSObject {
     private(set) var alwaysHiddenDividerItem: NSStatusItem?
     private var focusMirrorItem: NSStatusItem?
     private var spacerItems: [UUID: NSStatusItem] = [:]
+    private var groupFolderItems: [UUID: NSStatusItem] = [:]
 
     var onMainToggleLeftClick: ((_ optionPressed: Bool) -> Void)?
+    var onMainToggleCrowdedOffscreen: (() -> Void)?
+    var onPinnedGroupClicked: ((UUID, NSRect?) -> Void)?
     var onToggleHiddenInline: (() -> Void)?
     var onOpenFloatingBar: (() -> Void)?
     var onOpenCommandBar: (() -> Void)?
@@ -68,6 +71,27 @@ final class StatusBarSeparatorEngine: NSObject {
     private var consecutiveHealAttempts: Int = 0
     private var lastItemCreationDate: Date = .distantPast
 
+    private struct MainToggleVisualSignature: Equatable {
+        let isFocusModeActive: Bool
+        let iconStyle: MainIconStyle
+        let customText: String
+        let isExpanded: Bool
+        let toolTip: String
+    }
+
+    private struct DividerVisualSignature: Equatable {
+        let symbol: String?
+        let fallbackText: String
+        let toolTip: String?
+    }
+
+    private var appliedMainToggleSignature: MainToggleVisualSignature?
+    private var cachedMainToggleImages: [String: NSImage] = [:]
+    private var appliedDividerSignatures: [ObjectIdentifier: DividerVisualSignature] = [:]
+    private var cachedDividerImagesBySymbol: [String: NSImage] = [:]
+    private var appliedSpacerConfigs: [UUID: SpacerItemConfig] = [:]
+    private var cachedPillSpacerImage: NSImage?
+
     /// True when hidden icons are currently concealed (via MenuBarClientCore native hiding OR collapsed 745pt divider).
     var isPhysicallyCollapsed: Bool {
         if isNativeHidingActive {
@@ -91,7 +115,9 @@ final class StatusBarSeparatorEngine: NSObject {
 
         if mainToggleItem == nil {
             // Create right-to-left with pre-seeded Preferred Position offsets so MainToggle stays rightmost.
-            let main = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            // Pin main toggle priority to `0x7ffffffe` (Bartender 7 pattern) so cold-start third-party apps
+            // never evict Douhua Bar's toggle into the notch.
+            let main = makeHighPriorityMainStatusItem(length: NSStatusItem.variableLength)
             main.autosaveName = mainAutosave
             if let button = main.button {
                 button.target = self
@@ -121,6 +147,7 @@ final class StatusBarSeparatorEngine: NSObject {
 
         mainToggleItem?.isVisible = !hideMainIcon
         syncSpacers(settings.spacers)
+        syncPinnedGroups(settings.activeProfile.groups)
 
         let initialMode: SeparatorDisplayMode = (settings.hasCompletedOnboarding && settings.startCollapsedOnLaunch)
             ? .collapsed
@@ -132,7 +159,20 @@ final class StatusBarSeparatorEngine: NSObject {
         updateMetadata(from: settings, focusMode: focusMode)
         mainToggleItem?.isVisible = !hideMainIcon
         syncSpacers(settings.spacers)
+        syncPinnedGroups(settings.activeProfile.groups)
         applyMode(mode)
+    }
+
+    private func makeHighPriorityMainStatusItem(length: CGFloat) -> NSStatusItem {
+        let selector = NSSelectorFromString("_statusItemWithLength:withPriority:")
+        let statusBar = NSStatusBar.system
+        if statusBar.responds(to: selector),
+           let method = class_getInstanceMethod(type(of: statusBar), selector) {
+            typealias HighPriorityFn = @convention(c) (AnyObject, Selector, CGFloat, Int) -> NSStatusItem
+            let fn = unsafeBitCast(method_getImplementation(method), to: HighPriorityFn.self)
+            return fn(statusBar, selector, length, 0x7fff_fffe)
+        }
+        return statusBar.statusItem(withLength: length)
     }
 
     /// Emergency recovery: resets divider offsets, guarantees MainToggle visibility, and expands all items.
@@ -217,18 +257,29 @@ final class StatusBarSeparatorEngine: NSObject {
         let a = defs.object(forKey: alwaysKey) as? Double
 
         // Trailing offsets in macOS are measured inward from the right edge: smaller = further right.
-        if m == nil || h == nil || (m! >= h!) {
-            defs.set(defaultMainPreferredOffset, forKey: mainKey)
-            defs.set(defaultHiddenPreferredOffset, forKey: hiddenKey)
-            defs.set(defaultAlwaysPreferredOffset, forKey: alwaysKey)
-        } else if a == nil || (a! < h! + 120.0) {
-            defs.set(max(h! + 180.0, defaultAlwaysPreferredOffset), forKey: alwaysKey)
+        // Never overwrite an existing user-placed MainToggle offset just because hiddenDivider stayed at 124.
+        let resolvedMain = m ?? defaultMainPreferredOffset
+        if m == nil {
+            defs.set(resolvedMain, forKey: mainKey)
+        }
+        let resolvedHidden: Double
+        if let h, h > resolvedMain + 8.0 {
+            resolvedHidden = h
+        } else {
+            resolvedHidden = max(defaultHiddenPreferredOffset, resolvedMain + 24.0)
+            defs.set(resolvedHidden, forKey: hiddenKey)
+        }
+        if a == nil || (a! < resolvedHidden + 120.0) {
+            defs.set(max(resolvedHidden + 180.0, defaultAlwaysPreferredOffset), forKey: alwaysKey)
         }
         if defs.object(forKey: focusKey) == nil {
             defs.set(defaultFocusMirrorPreferredOffset, forKey: focusKey)
         }
 
-        for name in [mainAutosave, hiddenAutosave, alwaysAutosave] {
+        defs.set(!hideMainIcon, forKey: "NSStatusItem Visible \(mainAutosave)")
+        defs.set(!hideMainIcon, forKey: "NSStatusItem VisibleCC \(mainAutosave)")
+
+        for name in [hiddenAutosave, alwaysAutosave] {
             if defs.object(forKey: "NSStatusItem Visible \(name)") == nil {
                 defs.set(true, forKey: "NSStatusItem Visible \(name)")
             }
@@ -240,6 +291,41 @@ final class StatusBarSeparatorEngine: NSObject {
             defs.set(false, forKey: "NSStatusItem Visible \(focusMirrorAutosave)")
             defs.set(false, forKey: "NSStatusItem VisibleCC \(focusMirrorAutosave)")
         }
+    }
+
+    func isMainToggleVisiblyOnscreen(allowCreationGrace: Bool = true) -> Bool {
+        if hideMainIcon {
+            return true
+        }
+        if allowCreationGrace,
+           Date().timeIntervalSince(lastItemCreationDate) < 2.5,
+           let item = mainToggleItem,
+           item.isVisible {
+            return true
+        }
+        guard let item = mainToggleItem,
+              item.isVisible,
+              let win = item.button?.window,
+              let frame = frameInCGCoordinates(for: item),
+              frame.width >= 2 else {
+            return false
+        }
+        let screen = win.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let menuBarVisibleOnScreen = (screen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 24.0) >= 18.0
+        if menuBarVisibleOnScreen && !win.occlusionState.contains(.visible) {
+            return false
+        }
+        let screenMinX = screen?.frame.minX ?? 0.0
+        let screenMaxX = screen?.frame.maxX ?? 1800.0
+        let minVisibleX = screen?.auxiliaryTopRightArea?.minX ?? (screenMinX + 4.0)
+        return frame.minX >= minVisibleX - 4.0 && frame.maxX <= screenMaxX + 4.0
+    }
+
+    func resetMainToggleToVisiblePosition(preferredOffset: Double? = nil) {
+        hideMainIcon = false
+        consecutiveHealAttempts = 0
+        recreatePrimaryStatusItems(preservingMainPosition: false, explicitMainOffset: preferredOffset ?? 220.0)
+        applyMode(currentMode)
     }
 
     private func scheduleHealDividerOrderingCheck() {
@@ -257,27 +343,45 @@ final class StatusBarSeparatorEngine: NSObject {
         guard !isStillSettling else { return }
 
         let screen = mainToggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let minVisibleX: CGFloat = screen?.auxiliaryTopRightArea?.minX ?? 20.0
+        let screenMinX: CGFloat = screen?.frame.minX ?? 0.0
+        let minVisibleX: CGFloat = screen?.auxiliaryTopRightArea?.minX ?? (screenMinX + 20.0)
         let mainFrame = frameInCGCoordinates(for: mainToggleItem)
         let hiddenFrame = frameInCGCoordinates(for: hiddenDividerItem)
+        let mainVisiblyOnscreen = isMainToggleVisiblyOnscreen(allowCreationGrace: false)
 
-        // Case 1: MainToggle disappeared or was swallowed offscreen by an inverted/oversized hiddenDivider.
-        // In native hiding mode, do NOT recreate just because temporary crowding pushed minX left.
-        let mainMissingOrSwallowed: Bool = {
-            if isNativeHidingActive && currentMode != .allExpandedForOrganizing {
-                return (mainToggleItem?.isVisible != true)
+        if isNativeHidingActive && currentMode != .allExpandedForOrganizing {
+            if !mainVisiblyOnscreen {
+                onMainToggleCrowdedOffscreen?()
+                let itemMissing = (mainToggleItem?.isVisible != true)
                     || (mainFrame == nil)
                     || ((mainFrame?.width ?? 0) < 2)
+                guard consecutiveHealAttempts < 2 else { return }
+                if itemMissing || consecutiveHealAttempts >= 1 {
+                    consecutiveHealAttempts += 1
+                    recreatePrimaryStatusItems(
+                        preservingMainPosition: false,
+                        explicitMainOffset: defaultMainPreferredOffset
+                    )
+                    applyMode(currentMode)
+                } else {
+                    consecutiveHealAttempts += 1
+                    scheduleHealDividerOrderingCheck()
+                }
+                return
             }
-            return (mainToggleItem?.isVisible != true)
-                || (mainFrame == nil)
-                || ((mainFrame?.width ?? 0) < 2)
-                || ((mainFrame?.minX ?? -1) < (currentMode == .collapsed ? minVisibleX - 4 : -4))
-        }()
+            consecutiveHealAttempts = 0
+            return
+        }
+
+        // Case 1: MainToggle disappeared or was swallowed offscreen by an inverted/oversized hiddenDivider.
+        let mainMissingOrSwallowed: Bool = (mainToggleItem?.isVisible != true)
+            || (mainFrame == nil)
+            || ((mainFrame?.width ?? 0) < 2)
+            || !mainVisiblyOnscreen
+            || ((mainFrame?.minX ?? (screenMinX - 100)) < (currentMode == .collapsed ? minVisibleX - 4 : screenMinX - 4))
 
         // Case 2: Uncollapsed hiddenDivider sits to the right of MainToggle.
         let hiddenInverted: Bool = {
-            if isNativeHidingActive && currentMode != .allExpandedForOrganizing { return false }
             guard let mX = mainFrame?.minX, let hX = hiddenFrame?.minX,
                   (mainFrame?.width ?? 0) >= 2, (hiddenFrame?.width ?? 0) >= 2,
                   hiddenDividerItem?.isVisible == true,
@@ -287,7 +391,6 @@ final class StatusBarSeparatorEngine: NSObject {
 
         // Case 3: Uncollapsed alwaysHiddenDivider sits to the right of hiddenDivider.
         let alwaysInverted: Bool = {
-            if isNativeHidingActive && currentMode != .allExpandedForOrganizing { return false }
             guard alwaysHiddenDividerItem?.isVisible == true,
                   let hX = hiddenFrame?.minX,
                   let aFrame = frameInCGCoordinates(for: alwaysHiddenDividerItem),
@@ -301,38 +404,44 @@ final class StatusBarSeparatorEngine: NSObject {
         if mainMissingOrSwallowed || hiddenInverted || alwaysInverted {
             guard consecutiveHealAttempts < 2 else { return }
             consecutiveHealAttempts += 1
-
-            let defs = UserDefaults.standard
-            defs.set(defaultMainPreferredOffset, forKey: "NSStatusItem Preferred Position \(mainAutosave)")
-            defs.set(defaultHiddenPreferredOffset, forKey: "NSStatusItem Preferred Position \(hiddenAutosave)")
-            defs.set(defaultAlwaysPreferredOffset, forKey: "NSStatusItem Preferred Position \(alwaysAutosave)")
-            recreatePrimaryStatusItems()
+            let shouldPreserveMain = !mainMissingOrSwallowed
+            recreatePrimaryStatusItems(preservingMainPosition: shouldPreserveMain)
             applyMode(currentMode)
         } else if !isStillSettling {
             consecutiveHealAttempts = 0
         }
     }
 
-    private func recreatePrimaryStatusItems() {
+    private func recreatePrimaryStatusItems(
+        preservingMainPosition: Bool = true,
+        explicitMainOffset: Double? = nil
+    ) {
+        let defs = UserDefaults.standard
+        let savedMain = defs.object(forKey: "NSStatusItem Preferred Position \(mainAutosave)") as? Double
+        let targetMain = explicitMainOffset ?? (preservingMainPosition ? (savedMain ?? defaultMainPreferredOffset) : defaultMainPreferredOffset)
+        let targetHidden = max(defaultHiddenPreferredOffset, targetMain + 24.0)
+        let targetAlways = max(defaultAlwaysPreferredOffset, targetHidden + 180.0)
+
         if let m = mainToggleItem { NSStatusBar.system.removeStatusItem(m) }
         if let h = hiddenDividerItem { NSStatusBar.system.removeStatusItem(h) }
         if let a = alwaysHiddenDividerItem { NSStatusBar.system.removeStatusItem(a) }
         mainToggleItem = nil
         hiddenDividerItem = nil
         alwaysHiddenDividerItem = nil
+        appliedMainToggleSignature = nil
+        appliedDividerSignatures.removeAll()
 
         // CRITICAL: removeStatusItem clears NSStatusItem UserDefaults keys on macOS 27.
         // Re-seed all preferred positions & visibility flags AFTER removal and BEFORE recreation.
-        let defs = UserDefaults.standard
-        defs.set(defaultMainPreferredOffset, forKey: "NSStatusItem Preferred Position \(mainAutosave)")
-        defs.set(defaultHiddenPreferredOffset, forKey: "NSStatusItem Preferred Position \(hiddenAutosave)")
-        defs.set(defaultAlwaysPreferredOffset, forKey: "NSStatusItem Preferred Position \(alwaysAutosave)")
+        defs.set(targetMain, forKey: "NSStatusItem Preferred Position \(mainAutosave)")
+        defs.set(targetHidden, forKey: "NSStatusItem Preferred Position \(hiddenAutosave)")
+        defs.set(targetAlways, forKey: "NSStatusItem Preferred Position \(alwaysAutosave)")
         for name in [mainAutosave, hiddenAutosave, alwaysAutosave] {
             defs.set(true, forKey: "NSStatusItem Visible \(name)")
             defs.set(true, forKey: "NSStatusItem VisibleCC \(name)")
         }
 
-        let main = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let main = makeHighPriorityMainStatusItem(length: NSStatusItem.variableLength)
         main.autosaveName = mainAutosave
         main.button?.target = self
         main.button?.action = #selector(handleMainToggleClick(_:))
@@ -412,24 +521,26 @@ final class StatusBarSeparatorEngine: NSObject {
         let mainX = mainFrame?.minX
         let hiddenX = hiddenFrame?.minX
         let alwaysX = alwaysFrame?.minX
-        let minVisibleX: CGFloat = (mainToggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.auxiliaryTopRightArea?.minX ?? 20.0
+        let targetScreen = mainToggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let screenMinX: CGFloat = targetScreen?.frame.minX ?? 0.0
+        let minVisibleX: CGFloat = targetScreen?.auxiliaryTopRightArea?.minX ?? (screenMinX + 20.0)
 
         // Never expand hiddenDivider to 745pt unless MainToggle is confirmed onscreen to its right
         // (or MainToggle is intentionally hidden by user preference).
-        let mainIsConfirmedOnscreen = hideMainIcon || ((mainX ?? -1) >= minVisibleX - 4 && (mainFrame?.width ?? 0) > 2)
+        let mainIsConfirmedOnscreen = hideMainIcon || ((mainX ?? (screenMinX - 100)) >= minVisibleX - 4 && (mainFrame?.width ?? 0) > 2)
         let hiddenIsLeftOfMain: Bool = {
             if hideMainIcon { return true }
             guard let m = mainX, let h = hiddenX else { return false }
             if (hiddenDividerItem?.length ?? 0) > 100 {
                 return m >= minVisibleX - 4
             }
-            return h < m + 2 || h < 0
+            return h < m + 2 || h < screenMinX
         }()
         let safeToCollapseHidden = mainIsConfirmedOnscreen && hiddenIsLeftOfMain
 
         let safeToCollapseAlways: Bool = {
             guard let h = hiddenX, let a = alwaysX, alwaysHiddenDividerItem?.isVisible == true else { return false }
-            return a < h + 2 || a < 0
+            return a < h + 2 || a < screenMinX
         }()
 
         switch mode {
@@ -469,11 +580,14 @@ final class StatusBarSeparatorEngine: NSObject {
 
                         let mFrame = self.frameInCGCoordinates(for: self.mainToggleItem)
                         let hFrame = self.frameInCGCoordinates(for: self.hiddenDividerItem)
-                        let mainReady = self.hideMainIcon || ((mFrame?.minX ?? -1) >= minVisibleX - 4 && (mFrame?.width ?? 0) > 2)
+                        let retryScreen = self.mainToggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+                        let retryMinX: CGFloat = retryScreen?.frame.minX ?? screenMinX
+                        let retryFloorX: CGFloat = retryScreen?.auxiliaryTopRightArea?.minX ?? (retryMinX + 20.0)
+                        let mainReady = self.hideMainIcon || ((mFrame?.minX ?? (retryMinX - 100)) >= retryFloorX - 4 && (mFrame?.width ?? 0) > 2)
                         let hiddenLeftOfMain: Bool = {
                             if self.hideMainIcon { return true }
                             guard let m = mFrame?.minX, let h = hFrame?.minX else { return false }
-                            return h < m + 2 || h < 0
+                            return h < m + 2 || h < retryMinX
                         }()
 
                         if mainReady && hiddenLeftOfMain {
@@ -603,6 +717,9 @@ final class StatusBarSeparatorEngine: NSObject {
         for spacer in spacerItems.values {
             candidates.append(spacer)
         }
+        for folder in groupFolderItems.values {
+            candidates.append(folder)
+        }
         var frames: [CGRect] = []
         for item in candidates {
             guard let item, item.isVisible, item.length < 100,
@@ -613,6 +730,21 @@ final class StatusBarSeparatorEngine: NSObject {
             frames.append(frame)
         }
         return frames
+    }
+
+    func isPointInOwnTriggerButton(_ appKitPoint: NSPoint) -> Bool {
+        if let mainFrame = mainToggleItem?.button?.window?.frame,
+           mainToggleItem?.isVisible == true,
+           NSMouseInRect(appKitPoint, mainFrame, false) {
+            return true
+        }
+        for folder in groupFolderItems.values where folder.isVisible {
+            if let folderFrame = folder.button?.window?.frame,
+               NSMouseInRect(appKitPoint, folderFrame, false) {
+                return true
+            }
+        }
+        return false
     }
 
     private func setStatusItemVisible(
@@ -629,6 +761,8 @@ final class StatusBarSeparatorEngine: NSObject {
             if defs.object(forKey: key) == nil {
                 defs.set(fallbackOffset, forKey: key)
             }
+            defs.set(true, forKey: "NSStatusItem Visible \(autosaveName)")
+            defs.set(true, forKey: "NSStatusItem VisibleCC \(autosaveName)")
             if !item.isVisible {
                 item.isVisible = true
             }
@@ -642,31 +776,66 @@ final class StatusBarSeparatorEngine: NSObject {
                     defs.set(fallbackOffset, forKey: key)
                 }
             }
+            defs.set(false, forKey: "NSStatusItem Visible \(autosaveName)")
+            defs.set(false, forKey: "NSStatusItem VisibleCC \(autosaveName)")
         }
     }
 
     func updateMainToggleAppearance(isExpanded: Bool) {
         guard let button = mainToggleItem?.button else { return }
+        let trimmedText = currentCustomText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let signature = MainToggleVisualSignature(
+            isFocusModeActive: isFocusModeActive,
+            iconStyle: currentIconStyle,
+            customText: trimmedText,
+            isExpanded: isExpanded,
+            toolTip: l10n.mainButtonTooltip
+        )
+        guard appliedMainToggleSignature != signature else { return }
+        appliedMainToggleSignature = signature
+
         if isFocusModeActive {
             button.title = ""
-            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
-            let img = NSImage(systemSymbolName: "moon.fill", accessibilityDescription: "Douhua Bar Focus")?.withSymbolConfiguration(config)
-            img?.isTemplate = true
+            let cacheKey = "focus::moon.fill"
+            let img: NSImage?
+            if let cached = cachedMainToggleImages[cacheKey] {
+                img = cached
+            } else {
+                let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+                let created = NSImage(systemSymbolName: "moon.fill", accessibilityDescription: "Douhua Bar Focus")?.withSymbolConfiguration(config)
+                created?.isTemplate = true
+                if let created { cachedMainToggleImages[cacheKey] = created }
+                img = created
+            }
             button.image = img
         } else if currentIconStyle == .douhuaBowl {
             button.title = ""
-            button.image = makeDouhuaBowlTemplateIcon(isExpanded: isExpanded)
+            let cacheKey = "bowl::\(isExpanded)"
+            if let cached = cachedMainToggleImages[cacheKey] {
+                button.image = cached
+            } else {
+                let created = makeDouhuaBowlTemplateIcon(isExpanded: isExpanded)
+                cachedMainToggleImages[cacheKey] = created
+                button.image = created
+            }
         } else if currentIconStyle == .custom {
             button.image = nil
-            let text = currentCustomText.trimmingCharacters(in: .whitespacesAndNewlines)
-            button.title = text.isEmpty ? "豆" : String(text.prefix(4))
+            button.title = trimmedText.isEmpty ? "豆" : String(trimmedText.prefix(4))
             button.font = .systemFont(ofSize: 12, weight: .semibold)
         } else {
             button.title = ""
             let symbolName = currentIconStyle.sfSymbolName(isExpanded: isExpanded)
-            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-            let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Douhua Bar")?.withSymbolConfiguration(config)
-            img?.isTemplate = true
+            let cacheKey = "sym::\(symbolName)"
+            let img: NSImage?
+            if let cached = cachedMainToggleImages[cacheKey] {
+                img = cached
+            } else {
+                let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+                let created = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Douhua Bar")?.withSymbolConfiguration(config)
+                created?.isTemplate = true
+                if let created { cachedMainToggleImages[cacheKey] = created }
+                img = created
+            }
             button.image = img
         }
         button.toolTip = l10n.mainButtonTooltip
@@ -744,7 +913,9 @@ final class StatusBarSeparatorEngine: NSObject {
 
     func ownStatusWindowNumbers() -> Set<UInt32> {
         var ids = Set<UInt32>()
-        let items: [NSStatusItem?] = [mainToggleItem, hiddenDividerItem, alwaysHiddenDividerItem, focusMirrorItem] + Array(spacerItems.values)
+        let items: [NSStatusItem?] = [mainToggleItem, hiddenDividerItem, alwaysHiddenDividerItem, focusMirrorItem]
+            + Array(spacerItems.values)
+            + Array(groupFolderItems.values)
         for item in items {
             if let winNum = item?.button?.window?.windowNumber,
                let cgID = UInt32(exactly: winNum),
@@ -772,11 +943,24 @@ final class StatusBarSeparatorEngine: NSObject {
         toolTip: String?
     ) {
         guard let button else { return }
+        let key = ObjectIdentifier(button)
+        let signature = DividerVisualSignature(symbol: symbol, fallbackText: fallbackText, toolTip: toolTip)
+        guard appliedDividerSignatures[key] != signature else { return }
+        appliedDividerSignatures[key] = signature
+
         button.toolTip = toolTip
         if let symbol {
-            let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
-                img.isTemplate = true
+            let img: NSImage?
+            if let cached = cachedDividerImagesBySymbol[symbol] {
+                img = cached
+            } else {
+                let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                let created = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+                created?.isTemplate = true
+                if let created { cachedDividerImagesBySymbol[symbol] = created }
+                img = created
+            }
+            if let img {
                 button.image = img
                 button.title = ""
             } else {
@@ -791,15 +975,26 @@ final class StatusBarSeparatorEngine: NSObject {
     }
 
     private func syncSpacers(_ configs: [SpacerItemConfig]) {
-        let enabledConfigs = configs.filter(\.isEnabled)
-        let enabledIDs = Set(enabledConfigs.map(\.id))
+        let configuredIDs = Set(configs.map(\.id))
 
-        for (id, item) in spacerItems where !enabledIDs.contains(id) {
+        // Permanently deleted spacers: remove status item AND clean orphaned UserDefaults keys.
+        for (id, item) in spacerItems where !configuredIDs.contains(id) {
             NSStatusBar.system.removeStatusItem(item)
             spacerItems.removeValue(forKey: id)
+            appliedSpacerConfigs.removeValue(forKey: id)
+            let autosave = "DouhuaBar.Spacer.\(id.uuidString)"
+            UserDefaults.standard.removeObject(forKey: "NSStatusItem Visible \(autosave)")
+            UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position \(autosave)")
         }
 
-        for (idx, config) in enabledConfigs.enumerated() {
+        for (idx, config) in configs.enumerated() {
+            if !config.isEnabled {
+                // Keep disabled spacer instance hidden so macOS preserves its Cmd+Drag Preferred Position.
+                if let existing = spacerItems[config.id] {
+                    existing.isVisible = false
+                }
+                continue
+            }
             let item: NSStatusItem
             if let existing = spacerItems[config.id] {
                 item = existing
@@ -819,14 +1014,90 @@ final class StatusBarSeparatorEngine: NSObject {
                 item = created
             }
             item.isVisible = true
-            item.length = CGFloat(max(8, min(config.width, 80)))
+            let minConfigured = CGFloat(max(8, min(config.width, 80)))
+            let targetLength: CGFloat
+            if config.style == .customText {
+                let trimmed = config.customText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = trimmed.isEmpty ? "✦" : String(trimmed.prefix(8))
+                let textWidth = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width
+                targetLength = max(minConfigured, min(140, ceil(textWidth) + 10))
+            } else {
+                targetLength = minConfigured
+            }
+            if abs(item.length - targetLength) > 0.25 {
+                item.length = targetLength
+            }
             if let button = item.button {
                 button.target = self
                 button.action = #selector(handleDividerClicked(_:))
                 button.toolTip = l10n.hiddenDividerTooltip
-                applySpacerAppearance(button: button, config: config)
+                if appliedSpacerConfigs[config.id] != config {
+                    appliedSpacerConfigs[config.id] = config
+                    applySpacerAppearance(button: button, config: config)
+                }
             }
         }
+    }
+
+    func syncPinnedGroups(_ groups: [BarItemGroup]) {
+        let pinned = groups.filter { $0.pinAsMenuBarFolder && !$0.canonicalIDs.isEmpty }
+        let pinnedIDs = Set(pinned.map(\.id))
+
+        for (id, item) in groupFolderItems where !pinnedIDs.contains(id) {
+            NSStatusBar.system.removeStatusItem(item)
+            groupFolderItems.removeValue(forKey: id)
+            let autosave = "DouhuaBar.GroupFolder.\(id.uuidString)"
+            UserDefaults.standard.removeObject(forKey: "NSStatusItem Visible \(autosave)")
+            UserDefaults.standard.removeObject(forKey: "NSStatusItem Preferred Position \(autosave)")
+        }
+
+        for (idx, group) in pinned.enumerated() {
+            let item: NSStatusItem
+            if let existing = groupFolderItems[group.id] {
+                item = existing
+            } else {
+                let autosave = "DouhuaBar.GroupFolder.\(group.id.uuidString)"
+                if UserDefaults.standard.object(forKey: "NSStatusItem Visible \(autosave)") == nil {
+                    UserDefaults.standard.set(true, forKey: "NSStatusItem Visible \(autosave)")
+                }
+                if UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position \(autosave)") == nil {
+                    UserDefaults.standard.set(Double(150 + idx * 24), forKey: "NSStatusItem Preferred Position \(autosave)")
+                }
+                let created = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                created.autosaveName = autosave
+                groupFolderItems[group.id] = created
+                item = created
+            }
+            item.isVisible = true
+            if let button = item.button {
+                button.target = self
+                button.action = #selector(handlePinnedGroupClicked(_:))
+                button.sendAction(on: [.leftMouseUp])
+                button.identifier = NSUserInterfaceItemIdentifier(group.id.uuidString)
+                button.toolTip = group.name
+                let symbol = group.folderIconSymbol.isEmpty ? group.iconName : group.folderIconSymbol
+                if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: group.name)?
+                    .withSymbolConfiguration(.init(pointSize: 13, weight: .medium)) {
+                    img.isTemplate = true
+                    button.image = img
+                    button.title = ""
+                } else {
+                    button.image = nil
+                    button.title = String(group.name.prefix(2))
+                }
+            }
+        }
+    }
+
+    @objc private func handlePinnedGroupClicked(_ sender: NSStatusBarButton) {
+        guard let rawID = sender.identifier?.rawValue,
+              let groupID = UUID(uuidString: rawID) else {
+            return
+        }
+        let anchorRect: NSRect? = sender.window.map { win in
+            win.convertToScreen(sender.convert(sender.bounds, to: nil))
+        }
+        onPinnedGroupClicked?(groupID, anchorRect)
     }
 
     private func applySpacerAppearance(button: NSStatusBarButton, config: SpacerItemConfig) {
@@ -843,13 +1114,16 @@ final class StatusBarSeparatorEngine: NSObject {
             button.title = "•"
             button.font = .systemFont(ofSize: 12, weight: .bold)
         case .pill:
-            let img = NSImage(systemSymbolName: "capsule.portrait.fill", accessibilityDescription: "Spacer")?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
-            img?.isTemplate = true
-            button.image = img
+            if cachedPillSpacerImage == nil {
+                let img = NSImage(systemSymbolName: "capsule.portrait.fill", accessibilityDescription: "Spacer")?
+                    .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
+                img?.isTemplate = true
+                cachedPillSpacerImage = img
+            }
+            button.image = cachedPillSpacerImage
         case .customText:
             let trimmed = config.customText.trimmingCharacters(in: .whitespacesAndNewlines)
-            button.title = trimmed.isEmpty ? "✦" : String(trimmed.prefix(3))
+            button.title = trimmed.isEmpty ? "✦" : String(trimmed.prefix(8))
             button.font = .systemFont(ofSize: 11, weight: .medium)
         }
     }

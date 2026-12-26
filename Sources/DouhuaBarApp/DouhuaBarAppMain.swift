@@ -60,6 +60,9 @@ final class DouhuaBarAppDelegate: NSObject, NSApplicationDelegate {
         appState.onRequestPresentToppingNotification = { [weak self] entry in
             self?.toppingIslandController.presentLiveNotification(entry)
         }
+        appState.onRequestDismissToppingNotification = { [weak self] id in
+            self?.toppingIslandController.dismissLiveBanner(matchingID: id)
+        }
         appState.onRequestSyncFloatingBarAppearance = { [weak self] in
             self?.floatingBarController.syncAppearanceIfNeeded()
         }

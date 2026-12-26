@@ -14,6 +14,8 @@ final class ToppingsService {
 
     /// Fired whenever an actionable live notification arrives (socket, URL, test, or newly started dev port).
     @ObservationIgnored var onLiveNotificationArrived: ((AgentStatusEntry) -> Void)?
+    /// Fired when a notification is dismissed (`id`) or all pushed notifications are cleared (`nil`).
+    @ObservationIgnored var onLiveNotificationDismissed: ((String?) -> Void)?
     @ObservationIgnored var currentL10n: L10n = L10n(language: .system)
 
     private var pushedAgentEntries: [AgentStatusEntry] = []
@@ -24,6 +26,7 @@ final class ToppingsService {
     private var buildWatchTimer: Timer?
     private var hasCompletedInitialPortBaseline = false
     private var isAIAgentHubEnabled = false
+    private var lastSyncedToppings: Set<ToppingIdentifier>?
     private var isScanningPorts = false
     private var portScanGeneration: UInt64 = 0
     private var toppingsUIVisibleSources = Set<String>()
@@ -137,6 +140,8 @@ final class ToppingsService {
     }
 
     func syncEnabledToppings(_ enabled: Set<ToppingIdentifier>) {
+        guard lastSyncedToppings != enabled else { return }
+        lastSyncedToppings = enabled
         if !enabled.contains(.fileDropBowl) {
             stagedFiles.removeAll()
         }
@@ -152,6 +157,7 @@ final class ToppingsService {
     }
 
     func stopAll() {
+        lastSyncedToppings = nil
         stagedFiles.removeAll()
         stopAIAgentHub()
     }
@@ -191,6 +197,8 @@ final class ToppingsService {
         return String(cleaned.prefix(maxLength))
     }
 
+    private let maxPushedAgentEntries = 50
+
     func upsertAgentStatus(
         _ entry: AgentStatusEntry,
         notifyUser: Bool = true,
@@ -214,6 +222,12 @@ final class ToppingsService {
             pushedAgentEntries[idx] = sanitized
         } else {
             pushedAgentEntries.insert(sanitized, at: 0)
+            if pushedAgentEntries.count > maxPushedAgentEntries {
+                let overflow = pushedAgentEntries.suffix(from: maxPushedAgentEntries)
+                let droppedIDs = Set(overflow.map(\.id))
+                pushedAgentEntries.removeLast(overflow.count)
+                agentEntries.removeAll { droppedIDs.contains($0.id) }
+            }
         }
         if let idx = agentEntries.firstIndex(where: { $0.id == sanitized.id }) {
             agentEntries[idx] = sanitized
@@ -237,9 +251,10 @@ final class ToppingsService {
     }
 
     func copyCLINotifySnippet() {
-        let cmd = """
-        open "douhuabar://notify?id=task-1&source=Claude%20Code&state=approval&title=Build%20Finished"
-        """
+        let cliPath = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/SharedSupport/bin/douhua")
+            .path
+        let cmd = "\"\(cliPath)\" notify --id task-1 --source \"Claude Code\" --state approval --title \"Build Finished\""
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(cmd, forType: .string)
@@ -251,12 +266,14 @@ final class ToppingsService {
         if id.hasPrefix("auto.") || id.hasPrefix("workspace.") {
             dismissedAutoIDs.insert(id)
         }
+        onLiveNotificationDismissed?(id)
     }
 
     func clearAllNotifications() {
         let pushedIDs = Set(pushedAgentEntries.map(\.id))
         pushedAgentEntries.removeAll()
         agentEntries.removeAll { pushedIDs.contains($0.id) }
+        onLiveNotificationDismissed?(nil)
     }
 
     func focusTerminal(bundleID: String) {
@@ -290,10 +307,10 @@ final class ToppingsService {
         let workspaceAgents = Self.detectWorkspaceAIAgents()
         devPortScanTask?.cancel()
         devPortScanTask = Task.detached(priority: .utility) { [weak self] in
-            let ports = Self.scanListeningPortsSync()
-            let processScan = Self.scanDarwinProcessesForAgentsAndBuilds()
-            let cliAgents = processScan.cliAgents
-            let buildProcs = processScan.buildTasks
+            let systemSnapshot = Self.scanDarwinSystemSnapshot()
+            let ports = systemSnapshot.ports
+            let cliAgents = systemSnapshot.cliAgents
+            let buildProcs = systemSnapshot.buildTasks
             await MainActor.run {
                 guard let self else { return }
                 if self.portScanGeneration == scanGeneration {
@@ -371,9 +388,20 @@ final class ToppingsService {
                     self.devPorts = ports
                 }
                 var merged = self.pushedAgentEntries
-                for detected in (cliAgents + workspaceAgents) {
+                let previousByID = Dictionary(
+                    self.agentEntries.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                for var detected in (cliAgents + workspaceAgents) {
                     if self.dismissedAutoIDs.contains(detected.id) { continue }
                     if !merged.contains(where: { $0.id == detected.id }) {
+                        if let prev = previousByID[detected.id],
+                           prev.source == detected.source,
+                           prev.state == detected.state,
+                           prev.title == detected.title,
+                           prev.focusBundle == detected.focusBundle {
+                            detected.updatedAt = prev.updatedAt
+                        }
                         merged.append(detected)
                     }
                 }
@@ -531,36 +559,69 @@ final class ToppingsService {
         }
     }
 
-    nonisolated private static func verifyPIDIsListeningOnPort(pid: Int32, port: Int) -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        proc.arguments = ["-nP", "-a", "-p", String(pid), "-iTCP:\(String(port))", "-sTCP:LISTEN", "-F", "pn"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0,
-                  let text = String(data: data, encoding: .utf8) else {
-                return false
-            }
-            var sawPID = false
-            var sawPort = false
-            let expectedPIDLine = "p\(pid)"
-            let expectedPortSuffix = ":\(port)"
-            for line in text.split(separator: "\n") {
-                if line == expectedPIDLine {
-                    sawPID = true
-                } else if line.hasPrefix("n") && line.hasSuffix(expectedPortSuffix) {
-                    sawPort = true
-                }
-            }
-            return sawPID && sawPort
-        } catch {
-            return false
+    nonisolated private static func listeningTCPPorts(for pid: Int32) -> [Int] {
+        let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard fdBytes > 0 else { return [] }
+        let strideSize = MemoryLayout<proc_fdinfo>.stride
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(fdBytes) / strideSize + 8)
+        let actualBytes = fds.withUnsafeMutableBytes { buf -> Int32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return proc_pidinfo(pid, PROC_PIDLISTFDS, 0, base, Int32(buf.count))
         }
+        guard actualBytes > 0 else { return [] }
+        let fdCount = min(fds.count, Int(actualBytes) / strideSize)
+        var ports: [Int] = []
+        let expectedSocketSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+        for j in 0..<fdCount where fds[j].proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+            var sinfo = socket_fdinfo()
+            let ret = proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &sinfo, expectedSocketSize)
+            guard ret == expectedSocketSize,
+                  sinfo.psi.soi_kind == SOCKINFO_TCP,
+                  sinfo.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else {
+                continue
+            }
+            let rawPort = sinfo.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport
+            let port = Int(UInt16(truncatingIfNeeded: rawPort).bigEndian)
+            if port > 0 {
+                ports.append(port)
+            }
+        }
+        return ports
+    }
+
+    nonisolated private static func verifyPIDIsListeningOnPort(pid: Int32, port: Int) -> Bool {
+        guard pid > 0, port > 0 else { return false }
+        return listeningTCPPorts(for: pid).contains(port)
+    }
+
+    private nonisolated static let devPortExcludedSubstrings: [String] = [
+        "controlce", "rapportd", "sharingd", "airplay", "wechat", "weixin",
+        "telegram", "discord", "slack", "feishu", "lark", "dingtalk", "logioption",
+        "logimgr", "logiplugi", "spotify", "netease", "clash", "mihomo",
+        "sing-box", "surge", "v2ray", "xray", "dropbox", "onedrive", "adobe",
+        "creative", "figma", "cleanmymac", "lemon", "istat", "bartender", "douhuabar",
+        "raycast", "alfred", "1password", "bitwarden", "safari", "webkit",
+        "chrome", "firefox", "antigravit", "cursor helper",
+        "code helper", "windowserv", "systemuise", "loginwindo", "apsd", "identityse"
+    ]
+
+    private nonisolated static let devPortExcludedShortTokens: [String] = [
+        "qq", "agy", "music", "gemini"
+    ]
+
+    nonisolated private static func isExcludedFromDevPortScan(_ lowerProcessName: String) -> Bool {
+        for token in devPortExcludedShortTokens {
+            if lowerProcessName == token
+                || lowerProcessName.hasPrefix("\(token) ")
+                || lowerProcessName.hasPrefix("\(token)helper")
+                || lowerProcessName.hasPrefix("\(token).") {
+                return true
+            }
+        }
+        for banned in devPortExcludedSubstrings where lowerProcessName.contains(banned) {
+            return true
+        }
+        return false
     }
 
     nonisolated static func isGenuineDevServerPort(port: Int, processName: String) -> Bool {
@@ -572,17 +633,7 @@ final class ToppingsService {
         guard !cleaned.isEmpty else { return false }
 
         // Exclude chat clients, desktop utilities, Apple AirPlay/Continuity daemons, and peripheral drivers.
-        let excludedSubstrings = [
-            "controlce", "rapportd", "sharingd", "airplay", "qq", "wechat", "weixin",
-            "telegram", "discord", "slack", "feishu", "lark", "dingtalk", "logioption",
-            "logimgr", "logiplugi", "spotify", "netease", "music", "clash", "mihomo",
-            "sing-box", "surge", "v2ray", "xray", "dropbox", "onedrive", "adobe",
-            "creative", "figma", "cleanmymac", "lemon", "istat", "bartender", "douhuabar",
-            "raycast", "alfred", "1password", "bitwarden", "safari", "webkit",
-            "chrome", "firefox", "antigravit", "agy", "gemini", "cursor helper",
-            "code helper", "windowserv", "systemuise", "loginwindo", "apsd", "identityse"
-        ]
-        for banned in excludedSubstrings where cleaned.contains(banned) {
+        guard !isExcludedFromDevPortScan(cleaned) else {
             return false
         }
 
@@ -611,160 +662,161 @@ final class ToppingsService {
         return standardDevPorts.contains(port)
     }
 
-    nonisolated private static func scanListeningPortsSync() -> [DevPortInfo] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        proc.arguments = ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        let data: Data
-        do {
-            try proc.run()
-            data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-        } catch {
-            return []
-        }
-
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
-
-        var results: [DevPortInfo] = []
-        var seen = Set<Int>()
-        var currentPID: Int32 = 0
-        var currentCmd = "process"
-
-        for line in output.split(separator: "\n") {
-            guard let tag = line.first else { continue }
-            let val = String(line.dropFirst())
-            switch tag {
-            case "p":
-                currentPID = Int32(val) ?? 0
-            case "c":
-                currentCmd = val.replacingOccurrences(of: "\\x20", with: " ")
-            case "n":
-                if let colonIdx = val.lastIndex(of: ":"),
-                   let port = Int(val[val.index(after: colonIdx)...]),
-                   currentPID > 0,
-                   !seen.contains(port),
-                   isGenuineDevServerPort(port: port, processName: currentCmd) {
-                    seen.insert(port)
-                    results.append(DevPortInfo(port: port, pid: currentPID, processName: currentCmd))
-                }
-            default:
-                break
-            }
-        }
-        return results.sorted { $0.port < $1.port }
-    }
-
     private static func detectWorkspaceAIAgents() -> [AgentStatusEntry] {
-        let knownApps: [(token: String, label: String)] = [
-            ("antigravity", "Antigravity"),
-            ("com.todesktop.230313mzl4w4u92", "Cursor"),
-            ("cursor", "Cursor"),
-            ("windsurf", "Windsurf"),
-            ("com.anthropic.claudefordesktop", "Claude Desktop"),
-            ("com.openai.chat", "ChatGPT")
-        ]
-
         var entries: [AgentStatusEntry] = []
         var seenLabels = Set<String>()
 
-        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        for app in RunningAppCache.shared.entriesByPID.values where app.activationPolicy == .regular {
             let bid = (app.bundleIdentifier ?? "").lowercased()
             let name = (app.localizedName ?? "").lowercased()
-            for spec in knownApps where !seenLabels.contains(spec.label) {
-                if bid.contains(spec.token) || name == spec.token {
-                    seenLabels.insert(spec.label)
-                    entries.append(
-                        AgentStatusEntry(
-                            id: "workspace.\(spec.label.lowercased())",
-                            source: spec.label,
-                            state: "running",
-                            title: "IDE / Desktop Agent (PID \(String(app.processIdentifier)))",
-                            focusBundle: app.bundleIdentifier ?? ""
-                        )
-                    )
-                }
+            let matchedLabel: String?
+            if bid.hasPrefix("com.google.antigravity") || name == "antigravity" {
+                matchedLabel = "Antigravity"
+            } else if bid == "com.todesktop.230313mzl4w4u92" || bid.hasPrefix("com.cursor.") || name == "cursor" {
+                matchedLabel = "Cursor"
+            } else if bid.hasPrefix("com.exafunction.windsurf") || bid.hasPrefix("com.codeium.windsurf") || name == "windsurf" {
+                matchedLabel = "Windsurf"
+            } else if bid == "com.anthropic.claudefordesktop" {
+                matchedLabel = "Claude Desktop"
+            } else if bid == "com.openai.chat" {
+                matchedLabel = "ChatGPT"
+            } else {
+                matchedLabel = nil
             }
+            guard let label = matchedLabel, seenLabels.insert(label).inserted else { continue }
+            entries.append(
+                AgentStatusEntry(
+                    id: "workspace.\(label.lowercased())",
+                    source: label,
+                    state: "running",
+                    title: "IDE / Desktop Agent (PID \(String(app.pid)))",
+                    focusBundle: app.bundleIdentifier ?? ""
+                )
+            )
         }
         return entries
     }
 
-    nonisolated private static func scanDarwinProcessesForAgentsAndBuilds() -> (
+    nonisolated private static func asciiLowercaseEqual(_ slice: ArraySlice<CChar>, to expected: StaticString) -> Bool {
+        let count = slice.count
+        guard count == expected.utf8CodeUnitCount else { return false }
+        return expected.withUTF8Buffer { exp in
+            var idx = slice.startIndex
+            for i in 0..<count {
+                var b = UInt8(bitPattern: slice[idx])
+                if b >= 0x41 && b <= 0x5A { b &+= 0x20 }
+                if b != exp[i] { return false }
+                idx += 1
+            }
+            return true
+        }
+    }
+
+    nonisolated private static func scanDarwinSystemSnapshot() -> (
+        ports: [DevPortInfo],
         cliAgents: [AgentStatusEntry],
         buildTasks: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)]
     ) {
-        let count = proc_listallpids(nil, 0)
-        guard count > 0 else { return ([], [:]) }
+        let currentUID = getuid()
+        let estBytes = proc_listpids(UInt32(PROC_UID_ONLY), currentUID, nil, 0)
+        guard estBytes > 0 else { return ([], [], [:]) }
 
-        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        var pids = [pid_t](repeating: 0, count: Int(estBytes) / MemoryLayout<pid_t>.stride + 64)
         let bytes = pids.withUnsafeMutableBytes { buf -> Int32 in
             guard let base = buf.baseAddress else { return 0 }
-            return proc_listallpids(base, Int32(buf.count))
+            return proc_listpids(UInt32(PROC_UID_ONLY), currentUID, base, Int32(buf.count))
         }
-        guard bytes > 0 else { return ([], [:]) }
-        let actualCount = Int(bytes) / MemoryLayout<pid_t>.stride
+        guard bytes > 0 else { return ([], [], [:]) }
+        let actualCount = min(pids.count, Int(bytes) / MemoryLayout<pid_t>.stride)
+        let sortedPIDs = pids[0..<actualCount].filter { $0 > 0 }.sorted()
 
-        let knownCLIAgents: [(binary: String, label: String, detail: String)] = [
-            ("agy", "Antigravity Agent", "AI Workspace Engine Active"),
-            ("claude", "Claude Code", "CLI Session Active"),
-            ("codex", "Codex CLI", "CLI Session Active"),
-            ("gemini", "Gemini CLI", "CLI Session Active"),
-            ("aider", "Aider", "AI Pair Programming"),
-            ("opencode", "OpenCode", "Terminal Agent Active"),
-            ("ollama", "Ollama", "Local LLM Daemon Online"),
-            ("llama-server", "llama.cpp", "Local Inference Server")
+        let knownCLIAgents: [(binary: StaticString, key: String, label: String, detail: String, perPID: Bool)] = [
+            ("agy", "agy", "Antigravity Agent", "AI Workspace Engine Active", false),
+            ("claude", "claude", "Claude Code", "CLI Session Active", true),
+            ("codex", "codex", "Codex CLI", "CLI Session Active", true),
+            ("gemini", "gemini", "Gemini CLI", "CLI Session Active", true),
+            ("aider", "aider", "Aider", "AI Pair Programming", true),
+            ("opencode", "opencode", "OpenCode", "Terminal Agent Active", true),
+            ("ollama", "ollama", "Ollama", "Local LLM Daemon Online", false),
+            ("llama-server", "llama-server", "llama.cpp", "Local Inference Server", false)
         ]
 
-        let trackedBuildBinaries: [String: String] = [
-            "swift-build": "Swift Build",
-            "swift-test": "Swift Test",
-            "xcodebuild": "Xcode Build",
-            "cargo": "Cargo",
-            "gradle": "Gradle",
-            "pytest": "Pytest",
-            "tsc": "TypeScript",
-            "webpack": "Webpack"
+        let trackedBuildBinaries: [(binary: StaticString, label: String)] = [
+            ("swift-build", "Swift Build"),
+            ("swift-test", "Swift Test"),
+            ("xcodebuild", "Xcode Build"),
+            ("cargo", "Cargo"),
+            ("gradle", "Gradle"),
+            ("pytest", "Pytest"),
+            ("tsc", "TypeScript"),
+            ("webpack", "Webpack")
         ]
 
-        var found: [AgentStatusEntry] = []
+        var foundAgents: [AgentStatusEntry] = []
+        var foundPorts: [DevPortInfo] = []
+        var seenPorts = Set<Int>()
+        var seenDaemonKeys = Set<String>()
         var buildTasks: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)] = [:]
-        var seenSources = Set<String>()
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
 
-        for i in 0..<min(actualCount, pids.count) {
-            let pid = pids[i]
-            guard pid > 0 else { continue }
-            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        for pid in sortedPIDs {
+            let len = Int(proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)))
             guard len > 0 else { continue }
-            let rawBytes = pathBuffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }
-            let path = String(decoding: rawBytes, as: UTF8.self)
-            let baseName = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+            var nameStart = 0
+            var scanIdx = len - 1
+            while scanIdx >= 0 {
+                if pathBuffer[scanIdx] == 0x2F { // '/'
+                    nameStart = scanIdx + 1
+                    break
+                }
+                scanIdx -= 1
+            }
+            let baseSlice = pathBuffer[nameStart..<len]
+            guard !baseSlice.isEmpty else { continue }
 
-            for spec in knownCLIAgents where baseName == spec.binary && !seenSources.contains(spec.label) {
-                seenSources.insert(spec.label)
-                found.append(
+            for spec in knownCLIAgents where asciiLowercaseEqual(baseSlice, to: spec.binary) {
+                if !spec.perPID && !seenDaemonKeys.insert(spec.key).inserted {
+                    break
+                }
+                let entryID = spec.perPID ? "auto.\(spec.key).\(String(pid))" : "auto.\(spec.key)"
+                foundAgents.append(
                     AgentStatusEntry(
-                        id: "auto.\(spec.binary)",
+                        id: entryID,
                         source: spec.label,
                         state: "running",
                         title: "\(spec.detail) (PID \(String(pid)))",
                         focusBundle: ""
                     )
                 )
+                break
             }
 
-            if let buildLabel = trackedBuildBinaries[baseName],
-               let startInfo = processKernelStartTime(pid: pid) {
-                buildTasks[pid] = (buildLabel, startInfo.startedAt, startInfo.startTvSec)
+            for spec in trackedBuildBinaries where asciiLowercaseEqual(baseSlice, to: spec.binary) {
+                if let startInfo = processKernelStartTime(pid: pid) {
+                    buildTasks[pid] = (spec.label, startInfo.startedAt, startInfo.startTvSec)
+                }
+                break
+            }
+
+            let procName = String(decoding: baseSlice.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let cleanedProcLower = procName
+                .replacingOccurrences(of: "\\x20", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !cleanedProcLower.isEmpty, !isExcludedFromDevPortScan(cleanedProcLower) else {
+                continue
+            }
+            let listenPorts = listeningTCPPorts(for: pid)
+            guard !listenPorts.isEmpty else { continue }
+            for port in listenPorts where !seenPorts.contains(port) && isGenuineDevServerPort(port: port, processName: procName) {
+                seenPorts.insert(port)
+                foundPorts.append(DevPortInfo(port: port, pid: pid, processName: procName))
             }
         }
-        return (found, buildTasks)
+        return (foundPorts.sorted { $0.port < $1.port }, foundAgents, buildTasks)
     }
 
-    private enum SocketCommand: Sendable {
+    enum SocketCommand: Equatable, Sendable {
         case upsert(AgentStatusEntry)
         case dismiss(String)
     }
@@ -861,6 +913,28 @@ final class ToppingsService {
         socketReadSource = src
     }
 
+    nonisolated static func decodeSocketPayload(_ payload: Data) -> SocketCommand? {
+        guard !payload.isEmpty else { return nil }
+        let candidateData: Data
+        if let newlineIdx = payload.firstIndex(of: 0x0A) {
+            let firstLine = payload[..<newlineIdx]
+            candidateData = firstLine.isEmpty ? payload : Data(firstLine)
+        } else {
+            candidateData = payload
+        }
+        struct DismissProbe: Decodable {
+            let dismiss: String?
+        }
+        if let dismissID = (try? JSONDecoder().decode(DismissProbe.self, from: candidateData))?.dismiss,
+           !dismissID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .dismiss(dismissID)
+        }
+        guard let entry = try? JSONDecoder().decode(AgentStatusEntry.self, from: candidateData) else {
+            return nil
+        }
+        return .upsert(entry)
+    }
+
     private nonisolated static func readSocketCommand(clientFD: Int32) -> SocketCommand? {
         let flags = Darwin.fcntl(clientFD, F_GETFL)
         if flags >= 0 {
@@ -876,24 +950,21 @@ final class ToppingsService {
         var buf = [UInt8](repeating: 0, count: 4096)
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
         while payload.count < 65_536 {
-            guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { return nil }
+            guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { break }
             let n = Darwin.read(clientFD, &buf, buf.count)
             if n == 0 { break }
-            if n < 0 { return nil }
+            if n < 0 {
+                let err = Darwin.errno
+                if err == EINTR { continue }
+                if (err == EAGAIN || err == EWOULDBLOCK) && !payload.isEmpty { break }
+                return nil
+            }
             payload.append(contentsOf: buf[0..<n])
+            if buf[0..<n].contains(0x0A), let cmd = decodeSocketPayload(payload) {
+                return cmd
+            }
         }
-        guard !payload.isEmpty else { return nil }
-        struct DismissProbe: Decodable {
-            let dismiss: String?
-        }
-        if let dismissID = (try? JSONDecoder().decode(DismissProbe.self, from: payload))?.dismiss,
-           !dismissID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .dismiss(dismissID)
-        }
-        guard let entry = try? JSONDecoder().decode(AgentStatusEntry.self, from: payload) else {
-            return nil
-        }
-        return .upsert(entry)
+        return decodeSocketPayload(payload)
     }
 
     private func startDevPortMonitorIfNeeded() {
@@ -901,10 +972,26 @@ final class ToppingsService {
         rescheduleDevPortMonitorTimer()
     }
 
+    private var isPausedForInactiveSession: Bool = false
+
+    func setSessionInactive(_ inactive: Bool) {
+        guard isPausedForInactiveSession != inactive else { return }
+        isPausedForInactiveSession = inactive
+        if inactive {
+            devPortMonitorTimer?.invalidate()
+            devPortMonitorTimer = nil
+        } else {
+            rescheduleDevPortMonitorTimer()
+            if isAIAgentHubEnabled {
+                refreshDevPorts(force: false)
+            }
+        }
+    }
+
     private func rescheduleDevPortMonitorTimer() {
         devPortMonitorTimer?.invalidate()
         devPortMonitorTimer = nil
-        guard isAIAgentHubEnabled else { return }
+        guard isAIAgentHubEnabled, !isPausedForInactiveSession else { return }
         let interval: TimeInterval = toppingsUIVisibleSources.isEmpty ? 75.0 : 20.0
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in

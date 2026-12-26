@@ -157,7 +157,8 @@ public enum LayoutClassifier {
         let baseScore = fuzzyTextScore(
             query: query,
             primary: item.displayName,
-            corpus: "\(item.ownerName) \(item.searchableText)"
+            corpus: "\(item.ownerName) \(item.searchableText)",
+            pinyinCorpus: "\(item.ownerName) \(item.key.itemTitle)"
         )
         return baseScore
     }
@@ -170,7 +171,7 @@ public enum LayoutClassifier {
     }
 
     /// Dual-engine matching supporting exact/prefix/substring, subsequence, and native Chinese Pinyin + initials.
-    public static func fuzzyTextScore(query: String, primary: String, corpus: String) -> Int {
+    public static func fuzzyTextScore(query: String, primary: String, corpus: String, pinyinCorpus: String? = nil) -> Int {
         let pLower = primary.lowercased()
         let cLower = corpus.lowercased()
 
@@ -191,8 +192,9 @@ public enum LayoutClassifier {
             if primaryPinyin.full.contains(query) { return 420 }
         }
 
-        if canMatchPinyin && !isPureASCII(corpus) {
-            let corpusPinyin = pinyinForms(for: corpus)
+        let pCorpus = pinyinCorpus ?? corpus
+        if canMatchPinyin && !isPureASCII(pCorpus) {
+            let corpusPinyin = pinyinForms(for: pCorpus)
             if corpusPinyin.initials.contains(query) { return 380 }
             if corpusPinyin.full.contains(query) { return 340 }
         }

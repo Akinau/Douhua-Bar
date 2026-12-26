@@ -191,12 +191,17 @@ public enum DiagnosticPrivacyRedactor {
             copy.triggers = copy.triggers.map { trigger in
                 var t = trigger
                 t.name = redactMenuText(t.name, includeRaw: false, homePath: homePath, userName: userName)
-                if case .frontmostApp(let bid, let appName) = t.condition {
+                switch t.condition {
+                case .frontmostApp(let bid, let appName):
                     let redactedBid = bid.lowercased().hasPrefix("com.apple.")
                         ? bid
                         : "bundle:hash:\(fnv1a32Hex(bid))"
                     let redactedAppName = redactMenuText(appName, includeRaw: false, homePath: homePath, userName: userName)
                     t.condition = .frontmostApp(bundleIdentifier: redactedBid, appName: redactedAppName)
+                case .wifiSSID(let ssid):
+                    t.condition = .wifiSSID(ssid: redactMenuText(ssid, includeRaw: false, homePath: homePath, userName: userName))
+                default:
+                    break
                 }
                 return t
             }
@@ -235,8 +240,76 @@ public enum DiagnosticPrivacyRedactor {
                 redactedCounts[rKey, default: 0] += copy.itemClickCounts[key] ?? 0
             }
             copy.itemClickCounts = redactedCounts
+            var redactedHotkeys: [String: ShortcutKeyCombo] = [:]
+            for key in copy.perItemHotkeys.keys.sorted() {
+                let rKey = redactCanonicalID(key, includeRaw: false, homePath: homePath, userName: userName)
+                if let combo = copy.perItemHotkeys[key] {
+                    redactedHotkeys[rKey] = combo
+                }
+            }
+            copy.perItemHotkeys = redactedHotkeys
         }
         return copy
+    }
+
+    public static func sanitizedTraceEvent(
+        _ event: DiagnosticTraceEvent,
+        includeRawMenuTitles: Bool = false,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        userName: String = NSUserName()
+    ) -> DiagnosticTraceEvent {
+        let redactedMessage = redactPaths(in: event.message, homePath: homePath, userName: userName)
+        var redactedMeta: [String: String] = [:]
+        redactedMeta.reserveCapacity(event.metadata.count)
+        for (key, rawValue) in event.metadata {
+            let pathClean = redactPaths(in: rawValue, homePath: homePath, userName: userName)
+            guard !includeRawMenuTitles else {
+                redactedMeta[key] = pathClean
+                continue
+            }
+            let lowerKey = key.lowercased()
+            if lowerKey == "canonicalid" {
+                redactedMeta[key] = redactCanonicalID(pathClean, includeRaw: false, homePath: homePath, userName: userName)
+            } else if lowerKey == "changeditems" {
+                let parts = pathClean.split(separator: ",").map { segment -> String in
+                    let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let titleRange = trimmed.range(of: " (title=") {
+                        let idPart = String(trimmed[..<titleRange.lowerBound])
+                        var inner = String(trimmed[titleRange.upperBound...])
+                        if inner.hasSuffix(")") {
+                            inner.removeLast()
+                        }
+                        let rID = redactCanonicalID(idPart, includeRaw: false, homePath: homePath, userName: userName)
+                        let rTitle = redactMenuText(inner, includeRaw: false, homePath: homePath, userName: userName)
+                        return "\(rID) (title=\(rTitle))"
+                    }
+                    return redactCanonicalID(trimmed, includeRaw: false, homePath: homePath, userName: userName)
+                }
+                redactedMeta[key] = parts.joined(separator: ", ")
+            } else if lowerKey.contains("title") || lowerKey == "axdescription" || lowerKey == "itemtitle" {
+                redactedMeta[key] = redactMenuText(pathClean, includeRaw: false, homePath: homePath, userName: userName)
+            } else if pathClean.contains("::") {
+                if pathClean.contains(",") {
+                    let parts = pathClean.split(separator: ",").map {
+                        redactCanonicalID($0.trimmingCharacters(in: .whitespacesAndNewlines), includeRaw: false, homePath: homePath, userName: userName)
+                    }
+                    redactedMeta[key] = parts.joined(separator: ", ")
+                } else {
+                    redactedMeta[key] = redactCanonicalID(pathClean, includeRaw: false, homePath: homePath, userName: userName)
+                }
+            } else {
+                redactedMeta[key] = pathClean
+            }
+        }
+        return DiagnosticTraceEvent(
+            seq: event.seq,
+            timestampISO8601: event.timestampISO8601,
+            uptimeMs: event.uptimeMs,
+            category: event.category,
+            level: event.level,
+            message: redactedMessage,
+            metadata: redactedMeta
+        )
     }
 }
 

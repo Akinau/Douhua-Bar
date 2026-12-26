@@ -106,7 +106,10 @@ extension AppState {
             focusSyncState: DiagnosticFocusSyncState(
                 isFocusModeActive: isFocusModeActive,
                 lastObservedSystemFocusActive: lastObservedSystemFocusActive,
-                lastObservedFocusTitle: lastObservedFocusTitle,
+                lastObservedFocusTitle: DiagnosticPrivacyRedactor.redactMenuText(
+                    lastObservedFocusTitle,
+                    includeRaw: includeRawMenuTitlesInDiagnostics
+                ),
                 lastObservedFocusFallbackSymbol: lastObservedFocusFallbackSymbol,
                 hasFocusGlyph: lastObservedFocusGlyph != nil
             ),
@@ -144,7 +147,7 @@ extension AppState {
                 hasLiveSnapshot: snap != nil,
                 snapshotWidth: snap.map { Double($0.size.width) },
                 snapshotHeight: snap.map { Double($0.size.height) },
-                clickCount: settings.itemClickCounts[item.key.canonicalID] ?? 0,
+                clickCount: currentItemClickCounts()[item.key.canonicalID] ?? 0,
                 axTitle: DiagnosticPrivacyRedactor.redactPaths(in: item.axTitle),
                 axDescription: DiagnosticPrivacyRedactor.redactPaths(in: item.axDescription),
                 axIdentifier: item.key.axIdentifier,

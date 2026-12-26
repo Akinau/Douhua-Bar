@@ -38,16 +38,29 @@ enum CommandSearchEntry: Identifiable, Equatable {
 @MainActor
 @Observable
 final class CommandBarViewModel {
+    private struct ItemDigest: Equatable {
+        let id: String
+        let section: MenuBarSection
+        let displayName: String
+        let isOffscreen: Bool
+    }
+
+    private struct ProfileDigest: Equatable {
+        let id: UUID
+        let name: String
+        let iconName: String
+    }
+
     private struct EntriesCacheKey: Equatable {
         let query: String
         let scope: CommandFilterScope
         let language: AppLanguage
         let displayMode: SeparatorDisplayMode
         let isFocusModeActive: Bool
-        let itemIDs: [String]
+        let itemDigests: [ItemDigest]
         let subMenuCount: Int
-        let groupIDs: [UUID]
-        let profileIDs: [UUID]
+        let groups: [BarItemGroup]
+        let profiles: [ProfileDigest]
         let activeProfileID: UUID
     }
 
@@ -66,10 +79,14 @@ final class CommandBarViewModel {
             language: appState.settings.language,
             displayMode: appState.displayMode,
             isFocusModeActive: appState.isFocusModeActive,
-            itemIDs: appState.items.map(\.id),
+            itemDigests: appState.items.map {
+                ItemDigest(id: $0.id, section: $0.section, displayName: $0.displayName, isOffscreen: $0.isOffscreen)
+            },
             subMenuCount: appState.subMenuNodes.count,
-            groupIDs: appState.settings.activeProfile.groups.map(\.id),
-            profileIDs: appState.settings.profiles.map(\.id),
+            groups: appState.settings.activeProfile.groups,
+            profiles: appState.settings.profiles.map {
+                ProfileDigest(id: $0.id, name: $0.name, iconName: $0.iconName)
+            },
             activeProfileID: appState.settings.activeProfileId
         )
         if lastCacheKey == cacheKey {
@@ -303,7 +320,12 @@ final class CommandBarController {
                         if !entries.isEmpty {
                             let safeIdx = max(0, min(self.viewModel.selectedIndex, entries.count - 1))
                             if case .menuItem(let item) = entries[safeIdx], !item.isSystemItem {
-                                appState.confirmAndQuitMenuBarApp(pid: item.pid, appName: item.ownerName)
+                                self.hide()
+                                appState.confirmAndQuitMenuBarApp(
+                                    pid: item.pid,
+                                    bundleIdentifier: item.bundleIdentifier,
+                                    appName: item.ownerName
+                                )
                                 return nil
                             }
                         }
@@ -354,10 +376,14 @@ final class CommandBarController {
         case .subMenuAction(let node):
             appState.executeSubMenuNode(node)
         case .itemGroup(let group):
+            appState.activePinnedSubBarGroupID = nil
+            appState.pendingFloatingBarAnchorRect = nil
+            appState.pendingFloatingBarOpenedFromSubBar = false
             appState.pendingFloatingBarGroupFilterID = group.id
             appState.isFloatingBarOpenedByShowForUpdates = false
             appState.isFloatingBarVisible = true
             appState.onRequestShowFloatingBar?()
+            appState.scheduleAutoCollapseIfNeeded()
         case .quickAction(let id, _, _, _):
             switch id {
             case "toggleHidden":
@@ -464,6 +490,7 @@ private struct CommandBarContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                let _ = appState.snapshotRevision
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 4) {
@@ -651,6 +678,7 @@ private struct CommandBarRow: View {
         HStack(spacing: 12) {
             Image(nsImage: icon)
                 .resizable()
+                .renderingMode(icon.isTemplate ? .template : .original)
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
                 .foregroundStyle(.primary)

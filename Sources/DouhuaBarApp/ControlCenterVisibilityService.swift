@@ -58,6 +58,22 @@ final class ControlCenterVisibilityService {
     nonisolated(unsafe) private var activeScopedURL: URL?
     nonisolated(unsafe) private var hasStartedSecurityScope: Bool = false
     private var didAttemptBookmarkResolution: Bool = false
+    private var cachedUnbookmarkedReadable: (value: Bool, checkedAt: TimeInterval)?
+    private let unbookmarkedProbeTTL: TimeInterval = 4.0
+
+    func invalidateReadabilityProbeCache() {
+        cachedUnbookmarkedReadable = nil
+    }
+
+    private func cachedDirectReadability() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedUnbookmarkedReadable, now - cached.checkedAt < unbookmarkedProbeTTL {
+            return cached.value
+        }
+        let readable = Self.canActuallyOpenForReading(controlCenterGroupPlistURL)
+        cachedUnbookmarkedReadable = (readable, now)
+        return readable
+    }
 
     private var journalFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -97,10 +113,7 @@ final class ControlCenterVisibilityService {
     }
 
     var hasControlCenterPlistAccess: Bool {
-        if resolveSessionPlistURL() != nil {
-            return true
-        }
-        return Self.canActuallyOpenForReading(controlCenterGroupPlistURL)
+        resolveActivePlistURL() != nil
     }
 
     func requestControlCenterPlistAccess(
@@ -140,6 +153,7 @@ final class ControlCenterVisibilityService {
                 return
             }
             self.releaseActiveSecurityScope()
+            self.invalidateReadabilityProbeCache()
             let started = url.startAccessingSecurityScopedResource()
             if let bookmark = try? url.bookmarkData(
                 options: [.withSecurityScope],
@@ -277,11 +291,12 @@ final class ControlCenterVisibilityService {
 
         let preserveJournal = !globalSuspensionLeases.isEmpty || !tempRevealedLower.isEmpty
         let needsJournalRestore = effectiveHidden.isEmpty && !visibilityJournal.isEmpty && !preserveJournal
+        let journaledTempReveal = tempRevealedLower.intersection(Set(visibilityJournal.keys))
         let alwaysShownLower = Set(alwaysShownBundles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let accountedFor = activeConcealedBundleIDs.union(unmatchedHiddenBundleIDs)
         if lastErrorDescription == nil,
            lastAppliedHiddenSet == effectiveHidden,
-           lastAppliedForceAllowSet == tempRevealedLower,
+           lastAppliedForceAllowSet == journaledTempReveal,
            lastAppliedProtectedSet == protectedLower,
            lastAppliedAlwaysShownSet == alwaysShownLower,
            effectiveHidden.isSubset(of: accountedFor),
@@ -295,7 +310,7 @@ final class ControlCenterVisibilityService {
             runningAppPathsByBundleLower: mergedAppPaths,
             runningAppExecutablePathsByBundleLower: mergedExecPaths,
             alwaysShownBundles: alwaysShownBundles,
-            forceAllowBundles: tempRevealedLower,
+            forceAllowBundles: journaledTempReveal,
             preserveJournalKeysForRestored: preserveJournal
         )
 
@@ -336,18 +351,16 @@ final class ControlCenterVisibilityService {
         }
 
         let journalBundles = Set(visibilityJournal.keys.filter { !$0.hasPrefix("/") })
-        let forceAllow = Set(activeConcealedBundleIDs.map { $0.lowercased() })
-            .union(additionalLower)
-            .union(journalBundles)
+        let forceAllow = additionalLower
         let mergedAppPaths = mergeKnownPaths(
             RunningAppCache.shared.appPathsByBundleLower,
-            allowedKeys: forceAllow,
+            allowedKeys: additionalLower.union(journalBundles),
             into: &knownAppPathsByBundleLower,
             defaultsKey: knownAppPathsDefaultsKey
         )
         let mergedExecPaths = mergeKnownPaths(
             RunningAppCache.shared.executablePathsByBundleLower,
-            allowedKeys: forceAllow,
+            allowedKeys: additionalLower.union(journalBundles),
             into: &knownExecPathsByBundleLower,
             defaultsKey: knownExecPathsDefaultsKey
         )
@@ -754,6 +767,7 @@ final class ControlCenterVisibilityService {
     private func invalidateSessionURLOnIOError() {
         releaseActiveSecurityScope()
         didAttemptBookmarkResolution = false
+        invalidateReadabilityProbeCache()
     }
 
     private func releaseActiveSecurityScope() {
@@ -809,7 +823,7 @@ final class ControlCenterVisibilityService {
         if let scoped = resolveSessionPlistURL() {
             return scoped
         }
-        if Self.canActuallyOpenForReading(controlCenterGroupPlistURL) {
+        if cachedDirectReadability() {
             return controlCenterGroupPlistURL
         }
         return nil

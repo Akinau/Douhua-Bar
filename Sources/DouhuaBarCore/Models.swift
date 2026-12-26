@@ -34,20 +34,28 @@ public struct AgentStatusEntry: Identifiable, Codable, Equatable, Hashable, Send
         self.updatedAt = updatedAt
     }
 
+    private static let isoWithFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoBasic = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        source = try c.decode(String.self, forKey: .source)
-        title = try c.decode(String.self, forKey: .title)
+        let rawID = (try c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        id = rawID.isEmpty ? UUID().uuidString : rawID
+        let rawSource = (try c.decodeIfPresent(String.self, forKey: .source))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        source = rawSource.isEmpty ? "Agent" : rawSource
+        let rawTitle = (try c.decode(String.self, forKey: .title)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTitle.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .title, in: c, debugDescription: "Empty title")
+        }
+        title = rawTitle
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "info"
         focusBundle = try c.decodeIfPresent(String.self, forKey: .focusBundle) ?? ""
         if let decodedDate = try? c.decodeIfPresent(Date.self, forKey: .updatedAt) {
             updatedAt = decodedDate
         } else if let isoString = try? c.decodeIfPresent(String.self, forKey: .updatedAt) {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let isoBasic = ISO8601DateFormatter()
-            updatedAt = iso.date(from: isoString) ?? isoBasic.date(from: isoString) ?? Date()
+            updatedAt = (try? Self.isoWithFractional.parse(isoString))
+                ?? (try? Self.isoBasic.parse(isoString))
+                ?? Date()
         } else {
             updatedAt = Date()
         }
@@ -120,17 +128,34 @@ public struct BarItemGroup: Codable, Identifiable, Equatable, Hashable, Sendable
     public var name: String
     public var iconName: String
     public var canonicalIDs: [String]
+    public var pinAsMenuBarFolder: Bool
+    public var folderIconSymbol: String
 
     public init(
         id: UUID = UUID(),
         name: String,
         iconName: String = "folder.fill",
-        canonicalIDs: [String] = []
+        canonicalIDs: [String] = [],
+        pinAsMenuBarFolder: Bool = false,
+        folderIconSymbol: String = "folder.fill"
     ) {
         self.id = id
         self.name = name
         self.iconName = iconName
         self.canonicalIDs = canonicalIDs
+        self.pinAsMenuBarFolder = pinAsMenuBarFolder
+        self.folderIconSymbol = folderIconSymbol
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Group"
+        let decodedIcon = try c.decodeIfPresent(String.self, forKey: .iconName) ?? "folder.fill"
+        self.iconName = decodedIcon
+        self.canonicalIDs = try c.decodeIfPresent([String].self, forKey: .canonicalIDs) ?? []
+        self.pinAsMenuBarFolder = try c.decodeIfPresent(Bool.self, forKey: .pinAsMenuBarFolder) ?? false
+        self.folderIconSymbol = try c.decodeIfPresent(String.self, forKey: .folderIconSymbol) ?? decodedIcon
     }
 }
 
@@ -365,6 +390,8 @@ public struct MenuBarStylingConfig: Codable, Equatable, Hashable, Sendable {
     public var opacity: Double
     public var cornerRadius: Double
     public var showBorderHighlight: Bool
+    public var roundTopScreenCorners: Bool
+    public var screenCornerRadius: Double
 
     public init(
         isEnabled: Bool = false,
@@ -372,7 +399,9 @@ public struct MenuBarStylingConfig: Codable, Equatable, Hashable, Sendable {
         tintHex: String = "#1E293B",
         opacity: Double = 0.28,
         cornerRadius: Double = 10,
-        showBorderHighlight: Bool = true
+        showBorderHighlight: Bool = true,
+        roundTopScreenCorners: Bool = false,
+        screenCornerRadius: Double = 14.0
     ) {
         self.isEnabled = isEnabled
         self.style = style
@@ -380,6 +409,20 @@ public struct MenuBarStylingConfig: Codable, Equatable, Hashable, Sendable {
         self.opacity = opacity
         self.cornerRadius = cornerRadius
         self.showBorderHighlight = showBorderHighlight
+        self.roundTopScreenCorners = roundTopScreenCorners
+        self.screenCornerRadius = screenCornerRadius
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.style = try c.decodeIfPresent(MenuBarPillStyle.self, forKey: .style) ?? .separatePills
+        self.tintHex = try c.decodeIfPresent(String.self, forKey: .tintHex) ?? "#1E293B"
+        self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.28
+        self.cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 10
+        self.showBorderHighlight = try c.decodeIfPresent(Bool.self, forKey: .showBorderHighlight) ?? true
+        self.roundTopScreenCorners = try c.decodeIfPresent(Bool.self, forKey: .roundTopScreenCorners) ?? false
+        self.screenCornerRadius = try c.decodeIfPresent(Double.self, forKey: .screenCornerRadius) ?? 14.0
     }
 }
 
@@ -387,15 +430,30 @@ public struct ShowForUpdatesConfig: Codable, Equatable, Hashable, Sendable {
     public var isEnabled: Bool
     public var revealSeconds: Double
     public var watchedCanonicalIDs: Set<String>
+    public var enableVisualBadgeDiff: Bool
+    public var visualDifferenceThresholdPercent: Double
 
     public init(
         isEnabled: Bool = false,
         revealSeconds: Double = 6.0,
-        watchedCanonicalIDs: Set<String> = []
+        watchedCanonicalIDs: Set<String> = [],
+        enableVisualBadgeDiff: Bool = true,
+        visualDifferenceThresholdPercent: Double = 2.0
     ) {
         self.isEnabled = isEnabled
         self.revealSeconds = revealSeconds
         self.watchedCanonicalIDs = watchedCanonicalIDs
+        self.enableVisualBadgeDiff = enableVisualBadgeDiff
+        self.visualDifferenceThresholdPercent = visualDifferenceThresholdPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.revealSeconds = try c.decodeIfPresent(Double.self, forKey: .revealSeconds) ?? 6.0
+        self.watchedCanonicalIDs = try c.decodeIfPresent(Set<String>.self, forKey: .watchedCanonicalIDs) ?? []
+        self.enableVisualBadgeDiff = try c.decodeIfPresent(Bool.self, forKey: .enableVisualBadgeDiff) ?? true
+        self.visualDifferenceThresholdPercent = try c.decodeIfPresent(Double.self, forKey: .visualDifferenceThresholdPercent) ?? 2.0
     }
 
     private static let highFrequencyTelemetryBundlesLower: Set<String> = [
@@ -660,8 +718,19 @@ public struct ShortcutKeyCombo: Codable, Equatable, Hashable, Sendable {
         switch keyCode {
         case 49: return "Space"
         case 36: return "Return"
+        case 76: return "Enter"
         case 53: return "Esc"
         case 48: return "Tab"
+        case 51: return "⌫"
+        case 117: return "⌦"
+        case 115: return "Home"
+        case 119: return "End"
+        case 116: return "PageUp"
+        case 121: return "PageDown"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
         case 0: return "A"
         case 11: return "B"
         case 8: return "C"
@@ -698,6 +767,54 @@ public struct ShortcutKeyCombo: Codable, Equatable, Hashable, Sendable {
         case 28: return "8"
         case 25: return "9"
         case 29: return "0"
+        case 27: return "-"
+        case 24: return "="
+        case 33: return "["
+        case 30: return "]"
+        case 42: return "\\"
+        case 41: return ";"
+        case 39: return "'"
+        case 43: return ","
+        case 47: return "."
+        case 44: return "/"
+        case 50: return "`"
+        case 122: return "F1"
+        case 120: return "F2"
+        case 99: return "F3"
+        case 118: return "F4"
+        case 96: return "F5"
+        case 97: return "F6"
+        case 98: return "F7"
+        case 100: return "F8"
+        case 101: return "F9"
+        case 109: return "F10"
+        case 103: return "F11"
+        case 111: return "F12"
+        case 105: return "F13"
+        case 107: return "F14"
+        case 113: return "F15"
+        case 106: return "F16"
+        case 64: return "F17"
+        case 79: return "F18"
+        case 80: return "F19"
+        case 90: return "F20"
+        case 65: return "Num ."
+        case 67: return "Num *"
+        case 69: return "Num +"
+        case 71: return "Clear"
+        case 75: return "Num /"
+        case 78: return "Num -"
+        case 81: return "Num ="
+        case 82: return "Num 0"
+        case 83: return "Num 1"
+        case 84: return "Num 2"
+        case 85: return "Num 3"
+        case 86: return "Num 4"
+        case 87: return "Num 5"
+        case 88: return "Num 6"
+        case 89: return "Num 7"
+        case 91: return "Num 8"
+        case 92: return "Num 9"
         default: return "Key(\(keyCode))"
         }
     }
@@ -747,6 +864,37 @@ public enum HotkeyConflictDetector {
         }
         return conflicts
     }
+
+    public static func conflictingIdentifiers(in settings: DouhuaBarSettings) -> Set<String> {
+        var bindings: [(id: String, combo: ShortcutKeyCombo)] = [
+            ("commandBar", settings.commandBarHotkey),
+            ("toggleHidden", settings.toggleHiddenHotkey),
+            ("toggleFloatingBar", settings.toggleFloatingBarHotkey),
+            ("toggleOrganize", settings.toggleOrganizeHotkey),
+            ("toggleFocusMode", settings.toggleFocusModeHotkey)
+        ]
+        for key in settings.perItemHotkeys.keys.sorted() {
+            if let combo = settings.perItemHotkeys[key] {
+                bindings.append(("item:\(key)", combo))
+            }
+        }
+        return conflictingIdentifiers(in: bindings)
+    }
+}
+
+public enum EmptyMenuBarClickMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case disabled
+    case singleClick
+    case doubleClick
+
+    public var id: String { rawValue }
+}
+
+public enum TriggerRestorationPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case keepApplied
+    case restorePrevious
+
+    public var id: String { rawValue }
 }
 
 public enum TriggerCondition: Codable, Equatable, Hashable, Sendable {
@@ -759,6 +907,9 @@ public enum TriggerCondition: Codable, Equatable, Hashable, Sendable {
     case microphoneActive
     case screenSharingActive
     case frontmostApp(bundleIdentifier: String, appName: String)
+    case wifiSSID(ssid: String)
+    case batteryBelow(percent: Int)
+    case timeSchedule(startMinutes: Int, endMinutes: Int)
 }
 
 public enum TriggerAction: Codable, Equatable, Hashable, Sendable {
@@ -774,19 +925,45 @@ public struct AutomationTrigger: Codable, Identifiable, Equatable, Hashable, Sen
     public var isEnabled: Bool
     public var condition: TriggerCondition
     public var action: TriggerAction
+    public var restorationPolicy: TriggerRestorationPolicy
 
     public init(
         id: UUID = UUID(),
         name: String,
         isEnabled: Bool = true,
         condition: TriggerCondition,
-        action: TriggerAction
+        action: TriggerAction,
+        restorationPolicy: TriggerRestorationPolicy = .keepApplied
     ) {
         self.id = id
         self.name = name
         self.isEnabled = isEnabled
         self.condition = condition
         self.action = action
+        self.restorationPolicy = restorationPolicy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Trigger"
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let decodedCondition = try c.decode(TriggerCondition.self, forKey: .condition)
+        switch decodedCondition {
+        case .batteryBelow(let pct):
+            self.condition = .batteryBelow(percent: min(max(pct, 5), 95))
+        case .timeSchedule(let start, let end):
+            self.condition = .timeSchedule(
+                startMinutes: min(max(start, 0), 1439),
+                endMinutes: min(max(end, 0), 1439)
+            )
+        case .wifiSSID(let ssid):
+            self.condition = .wifiSSID(ssid: String(ssid.prefix(64)))
+        default:
+            self.condition = decodedCondition
+        }
+        self.action = try c.decode(TriggerAction.self, forKey: .action)
+        self.restorationPolicy = try c.decodeIfPresent(TriggerRestorationPolicy.self, forKey: .restorationPolicy) ?? .keepApplied
     }
 }
 
@@ -850,20 +1027,22 @@ public struct BarProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
             itemOrder.enumerated().map { ($0.element, $0.offset) },
             uniquingKeysWith: { first, _ in first }
         )
-        func effectiveRank(for item: MenuBarItemSnapshot) -> Int? {
-            if let direct = rankByID[item.key.canonicalID] {
-                return direct
-            }
-            if MenuBarIdentityReconciler.isMultiInstanceCanonicalID(item.key.canonicalID) {
-                let base = MenuBarIdentityReconciler.baseCanonicalID(strippingInstanceSuffixFrom: item.key.canonicalID)
-                return rankByID[base]
-            }
-            return nil
+        struct DecoratedItem {
+            let item: MenuBarItemSnapshot
+            let rank: Int?
+            let baseID: String
+            let ordinal: Int
         }
-        return items.sorted { lhs, rhs in
-            let lRank = effectiveRank(for: lhs)
-            let rRank = effectiveRank(for: rhs)
-            switch (lRank, rRank) {
+        let decorated = items.map { item -> DecoratedItem in
+            let cid = item.key.canonicalID
+            let split = MenuBarIdentityReconciler.splitMultiInstanceSuffix(cid)
+            let baseID = split?.base ?? cid
+            let rank = rankByID[cid] ?? (split != nil ? rankByID[baseID] : nil)
+            let ordinal = (split?.rawOrdinal).flatMap { $0 >= 2 ? $0 : nil } ?? 1
+            return DecoratedItem(item: item, rank: rank, baseID: baseID, ordinal: ordinal)
+        }
+        return decorated.sorted { lhs, rhs in
+            switch (lhs.rank, rhs.rank) {
             case let (l?, r?) where l != r:
                 return l < r
             case (_?, nil):
@@ -871,28 +1050,22 @@ public struct BarProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
             case (nil, _?):
                 return false
             default:
-                let lBase = MenuBarIdentityReconciler.baseCanonicalID(strippingInstanceSuffixFrom: lhs.key.canonicalID)
-                let rBase = MenuBarIdentityReconciler.baseCanonicalID(strippingInstanceSuffixFrom: rhs.key.canonicalID)
-                if lBase == rBase {
-                    let lOrd = MenuBarIdentityReconciler.instanceOrdinal(fromCanonicalID: lhs.key.canonicalID) ?? 1
-                    let rOrd = MenuBarIdentityReconciler.instanceOrdinal(fromCanonicalID: rhs.key.canonicalID) ?? 1
-                    if lOrd != rOrd {
-                        return lOrd < rOrd
-                    }
+                if lhs.baseID == rhs.baseID && lhs.ordinal != rhs.ordinal {
+                    return lhs.ordinal < rhs.ordinal
                 }
-                if lhs.isOffscreen != rhs.isOffscreen {
-                    return !lhs.isOffscreen
+                if lhs.item.isOffscreen != rhs.item.isOffscreen {
+                    return !lhs.item.isOffscreen
                 }
-                if !lhs.isOffscreen && !rhs.isOffscreen && abs(lhs.bounds.x - rhs.bounds.x) > 1.0 {
-                    return lhs.bounds.x < rhs.bounds.x
+                if !lhs.item.isOffscreen && !rhs.item.isOffscreen && abs(lhs.item.bounds.x - rhs.item.bounds.x) > 1.0 {
+                    return lhs.item.bounds.x < rhs.item.bounds.x
                 }
-                let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                let cmp = lhs.item.displayName.localizedCaseInsensitiveCompare(rhs.item.displayName)
                 if cmp != .orderedSame {
                     return cmp == .orderedAscending
                 }
-                return lhs.key.canonicalID < rhs.key.canonicalID
+                return lhs.item.key.canonicalID < rhs.item.key.canonicalID
             }
-        }
+        }.map(\.item)
     }
 
     public static func defaultProfiles(languageCode: String = "zh-Hans") -> [BarProfile] {
@@ -1006,6 +1179,14 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
     public var itemClickCounts: [String: Int]
     public var hasCompletedOnboarding: Bool
     public var diagnosticCaptureEnabled: Bool
+    public var emptyMenuBarClickMode: EmptyMenuBarClickMode
+    public var showHiddenItemsOnBigScreen: Bool
+    public var bigScreenMinWidth: Double
+    public var autoFallbackToFloatingBarOnOverflow: Bool
+    public var perItemHotkeys: [String: ShortcutKeyCombo]
+
+    public static let hoverTriggerDelayRange: ClosedRange<Int> = 60...1000
+    public static let bigScreenMinWidthRange: ClosedRange<Double> = 1440.0...5120.0
 
     public init(
         language: AppLanguage = .system,
@@ -1050,7 +1231,12 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         hideShownItemsWhenRevealingHidden: Bool = true,
         itemClickCounts: [String: Int] = [:],
         hasCompletedOnboarding: Bool = false,
-        diagnosticCaptureEnabled: Bool = false
+        diagnosticCaptureEnabled: Bool = false,
+        emptyMenuBarClickMode: EmptyMenuBarClickMode = .disabled,
+        showHiddenItemsOnBigScreen: Bool = false,
+        bigScreenMinWidth: Double = 1920.0,
+        autoFallbackToFloatingBarOnOverflow: Bool = true,
+        perItemHotkeys: [String: ShortcutKeyCombo] = [:]
     ) {
         self.language = language
         self.layoutMode = layoutMode
@@ -1071,7 +1257,7 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.enableOverflowProtection = enableOverflowProtection
         self.enableScreenCaptureSnapshots = enableScreenCaptureSnapshots
         self.enableHoverTrigger = enableHoverTrigger
-        self.hoverTriggerDelayMs = hoverTriggerDelayMs
+        self.hoverTriggerDelayMs = min(max(hoverTriggerDelayMs, Self.hoverTriggerDelayRange.lowerBound), Self.hoverTriggerDelayRange.upperBound)
         self.enableScrollTrigger = enableScrollTrigger
         self.startCollapsedOnLaunch = startCollapsedOnLaunch
         self.commandBarHotkey = commandBarHotkey
@@ -1096,6 +1282,11 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.itemClickCounts = itemClickCounts
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.diagnosticCaptureEnabled = diagnosticCaptureEnabled
+        self.emptyMenuBarClickMode = emptyMenuBarClickMode
+        self.showHiddenItemsOnBigScreen = showHiddenItemsOnBigScreen
+        self.bigScreenMinWidth = clampFinite(bigScreenMinWidth, default: 1920.0, to: Self.bigScreenMinWidthRange)
+        self.autoFallbackToFloatingBarOnOverflow = autoFallbackToFloatingBarOnOverflow
+        self.perItemHotkeys = perItemHotkeys
     }
 
     public init(from decoder: Decoder) throws {
@@ -1129,15 +1320,17 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         var decodedStyling = try c.decodeIfPresent(MenuBarStylingConfig.self, forKey: .menuBarStyling) ?? MenuBarStylingConfig()
         decodedStyling.opacity = clampFinite(decodedStyling.opacity, default: 0.28, to: 0.08...0.75)
         decodedStyling.cornerRadius = clampFinite(decodedStyling.cornerRadius, default: 10, to: 4...16)
+        decodedStyling.screenCornerRadius = clampFinite(decodedStyling.screenCornerRadius, default: 14.0, to: 6.0...28.0)
         self.menuBarStyling = decodedStyling
         var decodedUpdates = try c.decodeIfPresent(ShowForUpdatesConfig.self, forKey: .showForUpdates) ?? ShowForUpdatesConfig()
         decodedUpdates.revealSeconds = clampFinite(decodedUpdates.revealSeconds, default: 6.0, to: 2...60)
+        decodedUpdates.visualDifferenceThresholdPercent = clampFinite(decodedUpdates.visualDifferenceThresholdPercent, default: 2.0, to: 0.5...25.0)
         self.showForUpdates = decodedUpdates
         self.enableOverflowProtection = try c.decodeIfPresent(Bool.self, forKey: .enableOverflowProtection) ?? true
         self.enableScreenCaptureSnapshots = try c.decodeIfPresent(Bool.self, forKey: .enableScreenCaptureSnapshots) ?? true
         self.enableHoverTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableHoverTrigger) ?? false
         let rawHoverDelay = try c.decodeIfPresent(Int.self, forKey: .hoverTriggerDelayMs) ?? 250
-        self.hoverTriggerDelayMs = min(max(rawHoverDelay, 100), 2000)
+        self.hoverTriggerDelayMs = min(max(rawHoverDelay, Self.hoverTriggerDelayRange.lowerBound), Self.hoverTriggerDelayRange.upperBound)
         self.enableScrollTrigger = try c.decodeIfPresent(Bool.self, forKey: .enableScrollTrigger) ?? true
         self.startCollapsedOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .startCollapsedOnLaunch) ?? true
         self.commandBarHotkey = try c.decodeIfPresent(ShortcutKeyCombo.self, forKey: .commandBarHotkey) ?? .defaultCommandBar
@@ -1154,9 +1347,16 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.toppingCustomSoundPath = try c.decodeIfPresent(String.self, forKey: .toppingCustomSoundPath) ?? ""
         self.toppingSoundVolume = clampFinite(try c.decodeIfPresent(Double.self, forKey: .toppingSoundVolume) ?? 0.85, default: 0.85, to: 0.05...1.0)
         self.dotfilesSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .dotfilesSyncEnabled) ?? false
-        let legacyUseNative = try c.decodeIfPresent(Bool.self, forKey: .useNativeMacOS27Hiding) ?? true
-        let decodedEngine = try c.decodeIfPresent(MacOS27HidingEngine.self, forKey: .hidingEngine)
-            ?? (legacyUseNative ? .assessmentMode : .classicSpacer)
+        let legacyUseNative = try c.decodeIfPresent(Bool.self, forKey: .useNativeMacOS27Hiding)
+        let explicitEngine = try c.decodeIfPresent(MacOS27HidingEngine.self, forKey: .hidingEngine)
+        let decodedEngine: MacOS27HidingEngine
+        if let explicitEngine {
+            decodedEngine = explicitEngine
+        } else if let legacyUseNative {
+            decodedEngine = legacyUseNative ? .assessmentMode : .classicSpacer
+        } else {
+            decodedEngine = .assessmentMode
+        }
         self.hidingEngine = decodedEngine
         self.useNativeMacOS27Hiding = (decodedEngine != .classicSpacer)
         self.hasMigratedToNativeMacOS27Default = try c.decodeIfPresent(Bool.self, forKey: .hasMigratedToNativeMacOS27Default) ?? false
@@ -1166,6 +1366,11 @@ public struct DouhuaBarSettings: Codable, Equatable, Sendable {
         self.itemClickCounts = try c.decodeIfPresent([String: Int].self, forKey: .itemClickCounts) ?? [:]
         self.hasCompletedOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         self.diagnosticCaptureEnabled = try c.decodeIfPresent(Bool.self, forKey: .diagnosticCaptureEnabled) ?? false
+        self.emptyMenuBarClickMode = try c.decodeIfPresent(EmptyMenuBarClickMode.self, forKey: .emptyMenuBarClickMode) ?? .disabled
+        self.showHiddenItemsOnBigScreen = try c.decodeIfPresent(Bool.self, forKey: .showHiddenItemsOnBigScreen) ?? false
+        self.bigScreenMinWidth = clampFinite(try c.decodeIfPresent(Double.self, forKey: .bigScreenMinWidth) ?? 1920.0, default: 1920.0, to: Self.bigScreenMinWidthRange)
+        self.autoFallbackToFloatingBarOnOverflow = try c.decodeIfPresent(Bool.self, forKey: .autoFallbackToFloatingBarOnOverflow) ?? true
+        self.perItemHotkeys = try c.decodeIfPresent([String: ShortcutKeyCombo].self, forKey: .perItemHotkeys) ?? [:]
     }
 
     public static func defaultSettings(language: AppLanguage = .system) -> DouhuaBarSettings {
@@ -1233,6 +1438,26 @@ public struct DouhuaBarExportBundle: Codable, Equatable, Sendable {
 /// Normalizes volatile AX status bar strings (network speeds, unread badges, temperatures, clocks)
 /// so status item canonical keys and section assignments remain invariant across scans.
 public enum MenuBarTitleSanitizer {
+    private static let badgeCounterRegex = try? NSRegularExpression(pattern: #"^\d{1,5}\+?$"#)
+    private static let throughputRateRegex = try? NSRegularExpression(
+        pattern: #"\d+(?:[.,]\d+)?\s*(?:b|kb|mb|gb|tb|kib|mib|gib|kbps|mbps|gbps)/s|\d+\s*(?:bps|kbps|mbps|gbps)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let transferDirectionRegex = try? NSRegularExpression(
+        pattern: #"(?:下载|上传|下行|上行|\b(?:download|upload|down|up)\b)\s*[:：]?\s*\d+"#,
+        options: [.caseInsensitive]
+    )
+    private static let clockTimeRegex = try? NSRegularExpression(pattern: #"\b\d{1,2}:\d{2}(?::\d{2})?\b"#)
+    private static let sensorMetricsRegex = try? NSRegularExpression(
+        pattern: #"^\s*(?:[-+]?\d+(?:[.,]\d+)?\s*(?:%|℃|℉|°C|°F|°|RPM|MHz|GHz|W|mW|mAh|ms)\s*[,/|·]?\s*)+$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func matches(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
 
     /// Returns `true` when `raw` looks like live changing telemetry or an unread badge count
     /// rather than a stable app or menu item name.
@@ -1241,32 +1466,32 @@ public enum MenuBarTitleSanitizer {
         guard !trimmed.isEmpty else { return false }
 
         // 1. Pure numeric / badge counters (e.g. "2", "18", "99+")
-        if trimmed.range(of: #"^\d{1,5}\+?$"#, options: .regularExpression) != nil {
+        if matches(badgeCounterRegex, in: trimmed) {
             return true
         }
 
         // 2. Network / disk throughput or multi-direction transfer strings
-        if trimmed.range(of: #"(?i)\d+(?:[.,]\d+)?\s*(?:b|kb|mb|gb|tb|kib|mib|gib|kbps|mbps|gbps)/s|\d+\s*(?:bps|kbps|mbps|gbps)\b"#, options: .regularExpression) != nil {
+        if matches(throughputRateRegex, in: trimmed) {
             return true
         }
-        if trimmed.range(of: #"(?i)(?:下载|上传|下行|上行|\b(?:download|upload|down|up)\b)\s*[:：]?\s*\d+"#, options: .regularExpression) != nil {
+        if matches(transferDirectionRegex, in: trimmed) {
             return true
         }
 
         // 3. Multiline strings containing digits (e.g. stacked throughput "0KB/s\n11KB/s")
         if (trimmed.contains("\n") || trimmed.contains("\r")),
-           trimmed.range(of: #"\d"#, options: .regularExpression) != nil {
+           trimmed.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) {
             return true
         }
 
         // 4. Clocks & timers (e.g. "12:39", "22:21:05", "12月5日 12:39")
         if trimmed.count <= 40,
-           trimmed.range(of: #"\b\d{1,2}:\d{2}(?::\d{2})?\b"#, options: .regularExpression) != nil {
+           matches(clockTimeRegex, in: trimmed) {
             return true
         }
 
         // 5. Pure sensor metrics (percentages, temperatures, RPM, frequencies, wattage)
-        if trimmed.range(of: #"^\s*(?:[-+]?\d+(?:[.,]\d+)?\s*(?:%|℃|℉|°C|°F|°|RPM|MHz|GHz|W|mW|mAh|ms)\s*[,/|·]?\s*)+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if matches(sensorMetricsRegex, in: trimmed) {
             return true
         }
 
@@ -1450,23 +1675,46 @@ public enum MenuBarIdentityReconciler {
         }
     }
 
+    public static func splitMultiInstanceSuffix(_ canonicalID: String) -> (base: String, rawOrdinal: Int?)? {
+        let utf8 = canonicalID.utf8
+        guard utf8.count >= 6 else { return nil }
+        var idx = utf8.endIndex
+        var digitCount = 0
+        while idx > utf8.startIndex {
+            let prev = utf8.index(before: idx)
+            let b = utf8[prev]
+            if b >= 0x30 && b <= 0x39 {
+                digitCount += 1
+                idx = prev
+            } else {
+                break
+            }
+        }
+        guard digitCount > 0 else { return nil }
+        let marker = "#inst".utf8
+        var mIdx = marker.endIndex
+        var sIdx = idx
+        while mIdx > marker.startIndex {
+            guard sIdx > utf8.startIndex else { return nil }
+            mIdx = marker.index(before: mIdx)
+            sIdx = utf8.index(before: sIdx)
+            if utf8[sIdx] != marker[mIdx] { return nil }
+        }
+        let base = String(canonicalID[..<sIdx])
+        let digitsStr = String(canonicalID[idx...])
+        return (base, Int(digitsStr))
+    }
+
     public static func isMultiInstanceCanonicalID(_ canonicalID: String) -> Bool {
-        canonicalID.range(of: #"#inst\d+$"#, options: .regularExpression) != nil
+        splitMultiInstanceSuffix(canonicalID) != nil
     }
 
     public static func baseCanonicalID(strippingInstanceSuffixFrom canonicalID: String) -> String {
-        guard let range = canonicalID.range(of: #"#inst\d+$"#, options: .regularExpression) else {
-            return canonicalID
-        }
-        return String(canonicalID[..<range.lowerBound])
+        splitMultiInstanceSuffix(canonicalID)?.base ?? canonicalID
     }
 
     public static func instanceOrdinal(fromCanonicalID canonicalID: String) -> Int? {
-        guard let hashRange = canonicalID.range(of: #"#inst\d+$"#, options: .regularExpression) else {
-            return nil
-        }
-        let digits = canonicalID[hashRange].dropFirst("#inst".count)
-        guard let value = Int(digits), value >= 2 else { return nil }
+        guard let value = splitMultiInstanceSuffix(canonicalID)?.rawOrdinal, value >= 2 else { return nil }
         return value
     }
 
@@ -1871,9 +2119,49 @@ public enum MenuBarLiveActivityClassifier {
             return true
         }
         let idLower = identifier.lowercased()
+        if idLower.contains("controlcenter")
+            || idLower.contains("bento")
+            || idLower.contains("clock")
+            || idLower.contains("siri")
+            || idLower.contains("spotlight")
+            || idLower.contains("menuextra")
+            || idLower.contains("overflow") {
+            return false
+        }
         return idLower.hasPrefix("live-activity")
             || idLower.contains("liveactivity")
             || idLower.contains("live_activity")
+            || idLower.contains("visualsupport")
+            || idLower.contains("remotecontrol")
+            || idLower.contains("computeruse")
+            || idLower.contains("automation")
+            || idLower.contains("nowplaying")
+            || idLower.contains("mediaremote")
+            || idLower.contains("dynamicisland")
+            || idLower.contains("activitypill")
+    }
+
+    public static func localTopOffsetY(for frame: CGRect, screenQuartzFrames: [CGRect]) -> Double {
+        guard !screenQuartzFrames.isEmpty else {
+            return Double(frame.minY)
+        }
+        let xMatched = screenQuartzFrames.filter { q in
+            q.minX - 2.0 <= frame.midX && frame.midX <= q.maxX + 2.0
+        }
+        if let topBandScreen = xMatched.first(where: { q in
+            q.minY - 16.0 <= frame.midY && frame.midY <= q.minY + 96.0
+        }) {
+            return Double(frame.minY - topBandScreen.minY)
+        }
+        if let containingScreen = xMatched.first(where: { q in
+            q.minY - 16.0 <= frame.midY && frame.midY <= q.maxY + 16.0
+        }) {
+            return Double(frame.minY - containingScreen.minY)
+        }
+        if let nearestScreen = xMatched.min(by: { abs(frame.minY - $0.minY) < abs(frame.minY - $1.minY) }) {
+            return Double(frame.minY - nearestScreen.minY)
+        }
+        return Double(frame.minY)
     }
 
     public static func isExpandedLiveActivityOrPopover(
@@ -1882,7 +2170,8 @@ public enum MenuBarLiveActivityClassifier {
         identifier: String,
         frame: CGRect,
         menuBarMaxHeight: Double = defaultMenuBarMaxHeight,
-        compactPillMaxWidth: Double = defaultCompactPillMaxWidth
+        compactPillMaxWidth: Double = defaultCompactPillMaxWidth,
+        screenQuartzFrames: [CGRect] = []
     ) -> Bool {
         let roleLower = role.lowercased()
         let idLower = identifier.lowercased()
@@ -1895,7 +2184,8 @@ public enum MenuBarLiveActivityClassifier {
             }
         }
         // Any child/container under MenuBarAgent positioned below the top menu bar band with popover-like height.
-        if Double(frame.minY) >= 38.0 && Double(frame.height) > menuBarMaxHeight {
+        let localY = localTopOffsetY(for: frame, screenQuartzFrames: screenQuartzFrames)
+        if localY >= 38.0 && Double(frame.height) > menuBarMaxHeight {
             return true
         }
         return false
@@ -1908,20 +2198,23 @@ public enum MenuBarLiveActivityClassifier {
         title: String = "",
         description: String = "",
         frame: CGRect,
-        menuBarMaxHeight: Double = defaultMenuBarMaxHeight
+        menuBarMaxHeight: Double = defaultMenuBarMaxHeight,
+        screenQuartzFrames: [CGRect] = []
     ) -> Bool {
         if isExpandedLiveActivityOrPopover(
             role: role,
             subrole: subrole,
             identifier: identifier,
             frame: frame,
-            menuBarMaxHeight: menuBarMaxHeight
+            menuBarMaxHeight: menuBarMaxHeight,
+            screenQuartzFrames: screenQuartzFrames
         ) {
             return true
         }
         // Real MenuBarAgent status items (and the native `<<` overflow chevron AXButton)
-        // sit in the top menu bar band (y < 38, height <= 46).
-        if Double(frame.minY) >= 38.0 || Double(frame.height) > menuBarMaxHeight {
+        // sit in the top menu bar band (localY in -12..<38, height <= 46).
+        let localY = localTopOffsetY(for: frame, screenQuartzFrames: screenQuartzFrames)
+        if localY < -12.0 || localY >= 38.0 || Double(frame.height) > menuBarMaxHeight {
             return true
         }
         if MenuBarOverflowDetector.isOverflowIndicatorMetadata(
@@ -2099,6 +2392,69 @@ public enum NativeOverflowPlanner {
         case .alwaysShown:
             return preferConcealingShownBeforeHidden ? 1 : 2
         }
+    }
+
+    /// Computes the effective left barrier X on a screen's status-item lane.
+    /// On macOS 27.3, compact Live Activity / automation / media capsules do not anchor to the notch;
+    /// MenuBarAgent right-packs them immediately to the left of the leftmost visible status item.
+    /// Treating a capsule's current `maxX` as an immovable wall makes `leftmostStatusItemX - leftBarrierX`
+    /// permanently ~8pt regardless of empty space to the left of the capsules, causing a cascading
+    /// false-overflow loop. Instead, start from the immovable left wall (`max(screenMinX, notchRightX, appMenuRight)`)
+    /// and add the merged horizontal width (plus `pillInterItemGap`) of compact capsules sitting between
+    /// that immovable wall and `referenceRightX` (the leftmost status item's `minX`, or `screenMaxX` if none).
+    public static func computeEffectiveLeftBarrierX(
+        screenMinX: Double,
+        screenMaxX: Double?,
+        notchRightX: Double?,
+        frontmostAppMenuRightX: Double?,
+        liveActivityFramesOnScreen: [CGRect],
+        referenceRightX: Double? = nil,
+        pillInterItemGap: Double = 6.0
+    ) -> Double? {
+        var immovableWall = screenMinX
+        if let notchRightX {
+            immovableWall = max(immovableWall, notchRightX)
+        }
+        if let appMenuRight = frontmostAppMenuRightX,
+           appMenuRight >= screenMinX && appMenuRight <= (screenMaxX ?? appMenuRight) {
+            immovableWall = max(immovableWall, appMenuRight)
+        }
+
+        let upperBoundX = referenceRightX ?? screenMaxX ?? Double.greatestFiniteMagnitude
+        var intervals: [(start: Double, end: Double)] = []
+        for frame in liveActivityFramesOnScreen where frame.width > 1.0 {
+            let rawMinX = Double(frame.minX)
+            let rawMaxX = Double(frame.maxX)
+            guard rawMaxX > immovableWall + 1.0, rawMinX < upperBoundX - 1.0 else {
+                continue
+            }
+            let clampedStart = max(immovableWall, rawMinX)
+            let clampedEnd = min(upperBoundX, rawMaxX)
+            if clampedEnd - clampedStart > 1.0 {
+                intervals.append((clampedStart, clampedEnd))
+            }
+        }
+        intervals.sort { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            return lhs.end < rhs.end
+        }
+        var merged: [(start: Double, end: Double)] = []
+        for interval in intervals {
+            if let last = merged.last, interval.start <= last.end + 1.0 {
+                merged[merged.count - 1].end = max(last.end, interval.end)
+            } else {
+                merged.append(interval)
+            }
+        }
+
+        let occupiedByPills = merged.reduce(0.0) { partial, span in
+            partial + (span.end - span.start) + max(0.0, pillInterItemGap)
+        }
+        var barrier = immovableWall + occupiedByPills
+        if let screenMaxX {
+            barrier = min(barrier, screenMaxX)
+        }
+        return barrier > screenMinX + 20.0 ? barrier : nil
     }
 
     public static func computeAutomaticOverflowBundles(
@@ -2348,10 +2704,13 @@ public enum BundleIdentityMatcher {
     ]
 
     private static func isGenericRoot(_ lowerPrefix: String) -> Bool {
+        let segments = lowerPrefix.split(separator: ".")
+        if segments.count < 3 {
+            return true
+        }
         if lowerPrefix == "com.apple" || lowerPrefix.hasPrefix("com.apple.") || genericVendorRoots.contains(lowerPrefix) {
             return true
         }
-        let segments = lowerPrefix.split(separator: ".")
         if segments.count == 3 {
             let firstTwo = "\(segments[0]).\(segments[1])"
             if hostingNamespaces.contains(firstTwo) {
@@ -2373,7 +2732,7 @@ public enum BundleIdentityMatcher {
         }
         var components = trimmed.split(separator: ".")
         var strippedAny = false
-        while components.count >= 3,
+        while components.count >= 4,
               let last = components.last,
               isCompanionSegment(String(last).lowercased()) {
             components.removeLast()
@@ -2401,7 +2760,7 @@ public enum BundleIdentityMatcher {
         }
         func isChild(_ child: String, of parent: String) -> Bool {
             let parentSegments = parent.split(separator: ".")
-            guard parentSegments.count >= 2,
+            guard parentSegments.count >= 3,
                   !isGenericRoot(parent),
                   child.hasPrefix(parent + ".") else {
                 return false

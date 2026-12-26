@@ -20,6 +20,7 @@ private final class FloatingBarHostingView: NSHostingView<FloatingBarContentView
 private final class FloatingBarUIState {
     var includeAlwaysHidden: Bool = false
     var selectedGroupID: UUID? = nil
+    var isSubBarPopupMode: Bool = false
 }
 
 /// Sleek horizontal macOS 27 Liquid Glass menu-bar-style floating strip (Ice Bar / Bartender Bar style)
@@ -39,6 +40,7 @@ final class FloatingBarController {
     private var appliedTheme: FloatingBarTheme?
     private var appliedTintHex: String?
     private var appliedCornerRadius: Double?
+    private var appliedIconSize: Double?
     private var appliedMenuBarDark: Bool?
     private var visibilityGeneration: UInt64 = 0
 
@@ -72,12 +74,22 @@ final class FloatingBarController {
     func show() {
         guard let appState else { return }
         visibilityGeneration &+= 1
+        let wasAlreadyVisible = (panel?.isVisible == true)
         if let pendingGroup = appState.pendingFloatingBarGroupFilterID {
             uiState.selectedGroupID = pendingGroup
+            uiState.isSubBarPopupMode = appState.pendingFloatingBarOpenedFromSubBar
             appState.pendingFloatingBarGroupFilterID = nil
-        } else if let gid = uiState.selectedGroupID,
-                  !appState.settings.activeProfile.groups.contains(where: { $0.id == gid }) {
-            uiState.selectedGroupID = nil
+            appState.pendingFloatingBarOpenedFromSubBar = false
+        } else {
+            appState.pendingFloatingBarAnchorRect = nil
+            appState.activePinnedSubBarGroupID = nil
+            if uiState.isSubBarPopupMode {
+                uiState.selectedGroupID = nil
+                uiState.isSubBarPopupMode = false
+            } else if let gid = uiState.selectedGroupID,
+                      !appState.settings.activeProfile.groups.contains(where: { $0.id == gid }) {
+                uiState.selectedGroupID = nil
+            }
         }
 
         if panel == nil {
@@ -87,6 +99,12 @@ final class FloatingBarController {
         }
 
         guard let panel else { return }
+        if wasAlreadyVisible {
+            positionPanel(panel, appState: appState, animated: true)
+            panel.orderFrontRegardless()
+            installDismissMonitors()
+            return
+        }
         positionPanel(panel, appState: appState, animated: false)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -102,6 +120,8 @@ final class FloatingBarController {
         visibilityGeneration &+= 1
         let expectedGen = visibilityGeneration
         removeDismissMonitors()
+        appState?.pendingFloatingBarAnchorRect = nil
+        appState?.activePinnedSubBarGroupID = nil
         AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
         guard let panel, panel.isVisible else { return }
         if immediate {
@@ -176,6 +196,13 @@ final class FloatingBarController {
     func syncAppearanceIfNeeded() {
         guard let appState else { return }
         refreshGlassContainerIfThemeChanged(appState: appState)
+        let iconSizeChanged = (appliedIconSize != appState.settings.floatingBarIconSize)
+        appliedIconSize = appState.settings.floatingBarIconSize
+        if let panel, panel.isVisible || iconSizeChanged {
+            if panel.isVisible {
+                positionPanel(panel, appState: appState, animated: false)
+            }
+        }
     }
 
     private func resolvedAppearance(for appState: AppState) -> (nsAppearance: NSAppearance?, isDark: Bool) {
@@ -216,6 +243,22 @@ final class FloatingBarController {
         let radius = effectiveCornerRadius(appState: appState)
         let resolved = resolvedAppearance(for: appState)
         panel.appearance = resolved.nsAppearance
+        if let existing = panel.contentView,
+           hosting.isDescendant(of: existing),
+           LiquidGlassContainerFactory.updateBackgroundViewIfPossible(
+               existing,
+               theme: s.floatingBarTheme,
+               tintHex: s.floatingBarTintHex,
+               cornerRadius: radius,
+               appearance: resolved.nsAppearance
+           ) {
+            appliedTheme = s.floatingBarTheme
+            appliedTintHex = s.floatingBarTintHex
+            appliedCornerRadius = Double(radius)
+            appliedIconSize = s.floatingBarIconSize
+            appliedMenuBarDark = resolved.isDark
+            return
+        }
         hosting.removeFromSuperview()
         let container = LiquidGlassContainerFactory.makeBackgroundView(
             theme: s.floatingBarTheme,
@@ -228,13 +271,17 @@ final class FloatingBarController {
         appliedTheme = s.floatingBarTheme
         appliedTintHex = s.floatingBarTintHex
         appliedCornerRadius = Double(radius)
+        appliedIconSize = s.floatingBarIconSize
         appliedMenuBarDark = resolved.isDark
     }
 
     private func positionPanel(_ panel: NSPanel, appState: AppState, animated: Bool) {
-        let rawAnchor = appState.separatorEngine.mainToggleItem?.button?.window?.frame
+        let rawAnchor = appState.pendingFloatingBarAnchorRect ?? appState.separatorEngine.mainToggleItem?.button?.window?.frame
         let anchorScreen = rawAnchor.flatMap { ScreenMenuBarBounds.appKitScreen(forAppKitRect: $0) }
         let anchorFrame: CGRect? = {
+            if let pinnedAnchor = appState.pendingFloatingBarAnchorRect, pinnedAnchor.width >= 2 {
+                return pinnedAnchor
+            }
             guard !appState.settings.hideMainStatusIcon,
                   let rawAnchor,
                   let anchorScreen,
@@ -249,8 +296,9 @@ final class FloatingBarController {
         guard let screen = targetScreen else { return }
 
         let primaryItems = appState.currentlyHiddenBarItems(includeAlwaysHidden: uiState.includeAlwaysHidden)
-        let fallbackItems = appState.currentlyHiddenBarItems(includeAlwaysHidden: true)
-        let baseItems = primaryItems.isEmpty ? fallbackItems : primaryItems
+        let baseItems = (primaryItems.isEmpty && !uiState.includeAlwaysHidden)
+            ? appState.currentlyHiddenBarItems(includeAlwaysHidden: true).filter { $0.section == .alwaysHidden }
+            : primaryItems
         let activeGroups = appState.settings.activeProfile.groups
         let items: [MenuBarItemSnapshot]
         if let gid = uiState.selectedGroupID,
@@ -272,7 +320,7 @@ final class FloatingBarController {
                 glyphHeight: targetGlyphHeight
             )
         }
-        let groupStripExtra = activeGroups.isEmpty ? 0.0 : min(220.0, Double(activeGroups.count + 1) * 46.0 + 18.0)
+        let groupStripExtra = (activeGroups.isEmpty || uiState.isSubBarPopupMode) ? 0.0 : min(220.0, Double(activeGroups.count + 1) * 46.0 + 18.0)
         let computedWidth = min(
             Double(screen.visibleFrame.width) - 24.0,
             FloatingBarLayoutMetrics.panelWidth(
@@ -307,8 +355,7 @@ final class FloatingBarController {
                 guard let self, let panel = self.panel, panel.isVisible else { return }
                 let mouse = NSEvent.mouseLocation
                 if !NSMouseInRect(mouse, panel.frame, false) {
-                    if let btnFrame = self.appState?.separatorEngine.mainToggleItem?.button?.window?.frame,
-                       NSMouseInRect(mouse, btnFrame, false) {
+                    if self.appState?.separatorEngine.isPointInOwnTriggerButton(mouse) == true {
                         return
                     }
                     self.dismissCleanly()
@@ -319,8 +366,7 @@ final class FloatingBarController {
             guard let self, let panel = self.panel, panel.isVisible else { return event }
             if event.window !== panel {
                 let mouse = NSEvent.mouseLocation
-                if let btnFrame = self.appState?.separatorEngine.mainToggleItem?.button?.window?.frame,
-                   NSMouseInRect(mouse, btnFrame, false) {
+                if self.appState?.separatorEngine.isPointInOwnTriggerButton(mouse) == true {
                     return event
                 }
                 self.dismissCleanly()
@@ -358,6 +404,7 @@ final class FloatingBarController {
 
     private func dismissCleanly() {
         appState?.isFloatingBarVisible = false
+        appState?.activePinnedSubBarGroupID = nil
         appState?.systemMonitor.recordManualDismiss()
         hide()
     }
@@ -380,6 +427,13 @@ final class FloatingBarController {
             self.appSwitchObserver = nil
         }
     }
+}
+
+private struct FloatingBarLayoutSignature: Equatable {
+    let itemIDs: [String]
+    let glyphWidths: [Int]
+    let iconSizeBucket: Int
+    let groupIDs: [UUID]
 }
 
 private struct FloatingBarContentView: View {
@@ -407,7 +461,7 @@ private struct FloatingBarContentView: View {
     }
 
     var body: some View {
-        let _ = appState.lastScanDate
+        let _ = appState.snapshotRevision
         let l10n = appState.l10n
         let groups = appState.settings.activeProfile.groups
         let items = displayedItems
@@ -423,8 +477,15 @@ private struct FloatingBarContentView: View {
             }
         }()
 
+        let layoutSignature = FloatingBarLayoutSignature(
+            itemIDs: items.map(\.id),
+            glyphWidths: glyphWidthSignature,
+            iconSizeBucket: Int(appState.settings.floatingBarIconSize.rounded()),
+            groupIDs: groups.map(\.id)
+        )
+
         HStack(spacing: 8) {
-            if !groups.isEmpty {
+            if !groups.isEmpty && !uiState.isSubBarPopupMode {
                 HStack(spacing: 4) {
                     Button {
                         uiState.selectedGroupID = nil
@@ -594,17 +655,8 @@ private struct FloatingBarContentView: View {
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .applyFloatingBarSurfaceModifiers(preferDark: preferDark)
-        .onChange(of: items.count) { _, _ in
-            onLayoutNeeded()
-        }
-        .onChange(of: items.map(\.id)) { _, _ in
-            onLayoutNeeded()
-        }
-        .onChange(of: glyphWidthSignature) { _, _ in
-            onLayoutNeeded()
-        }
-        .onChange(of: groups.map(\.id)) { _, newIDs in
-            if let gid = uiState.selectedGroupID, !newIDs.contains(gid) {
+        .onChange(of: layoutSignature) { _, newSig in
+            if let gid = uiState.selectedGroupID, !newSig.groupIDs.contains(gid) {
                 uiState.selectedGroupID = nil
             }
             onLayoutNeeded()

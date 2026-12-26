@@ -54,7 +54,9 @@ final class PermissionHelperHUDController {
     func hide() {
         pollTask?.cancel()
         pollTask = nil
+        AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
         panel?.orderOut(nil)
+        AppKitTooltipCleaner.dismissStrandedToolTipWindows(clearingRootView: panel?.contentView)
     }
 
     private func rebuildContent(appState: AppState) {
@@ -220,6 +222,8 @@ private struct DraggableAppIconRepresentable: NSViewRepresentable {
 private final class DraggableBundleIconNSView: NSView, NSDraggingSource {
     private let imageView = NSImageView()
     private var mouseDownEvent: NSEvent?
+    private var mouseDownLocation: NSPoint?
+    private var didStartDrag = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -246,15 +250,27 @@ private final class DraggableBundleIconNSView: NSView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         mouseDownEvent = event
+        mouseDownLocation = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !didStartDrag, let start = mouseDownLocation else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        guard hypot(current.x - start.x, current.y - start.y) >= 4.0 else { return }
+        didStartDrag = true
         let startEvent = mouseDownEvent ?? event
         let bundleURL = Bundle.main.bundleURL as NSURL
         let draggingItem = NSDraggingItem(pasteboardWriter: bundleURL)
         let icon = imageView.image ?? NSImage()
         draggingItem.setDraggingFrame(bounds, contents: icon)
         beginDraggingSession(with: [draggingItem], event: startEvent, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        mouseDownEvent = nil
+        mouseDownLocation = nil
+        didStartDrag = false
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {

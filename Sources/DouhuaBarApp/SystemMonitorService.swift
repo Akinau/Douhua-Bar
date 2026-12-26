@@ -1,8 +1,42 @@
 import AppKit
 import CoreAudio
 import CoreGraphics
+import CoreLocation
 import IOKit.ps
 import DouhuaBarCore
+
+@MainActor
+private final class WiFiLocationAuthorizationHelper: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    var onAuthorizationChanged: (() -> Void)?
+
+    override init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    var authorizationStatus: CLAuthorizationStatus {
+        manager.authorizationStatus
+    }
+
+    func requestAuthorization(openSettingsIfDenied: Bool) {
+        let status = manager.authorizationStatus
+        if status == .notDetermined {
+            NSApp.activate(ignoringOtherApps: true)
+            manager.requestWhenInUseAuthorization()
+        } else if (status == .denied || status == .restricted) && openSettingsIfDenied {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        Task { @MainActor [weak self] in
+            self?.onAuthorizationChanged?()
+        }
+    }
+}
 
 /// Observes system context changes (battery, appearance, displays, mic, screen sharing, frontmost app, sleep/wake)
 /// with 2-phase hardware topology debounce (300ms + 1200ms) and hover/scroll triggers.
@@ -12,13 +46,60 @@ final class SystemMonitorService {
     var onMenuBarHoverTriggered: ((NSPoint) -> Void)?
     var onMenuBarScrollTriggered: ((_ deltaY: CGFloat, _ location: NSPoint) -> Void)?
     var onMenuBarOptionRightClick: ((NSPoint) -> Void)?
+    var onMenuBarLeftClick: ((_ location: NSPoint, _ clickCount: Int) -> Void)?
+    var onSessionActivityChanged: ((_ isInactive: Bool) -> Void)?
     var onWakeOrSpaceChanged: (() -> Void)?
     var onMenuBarOwningAppLayoutSettled: (() -> Void)?
     var onApplicationWillLaunch: ((NSRunningApplication) -> Void)?
     var onApplicationLaunched: ((NSRunningApplication) -> Void)?
     var onApplicationTerminated: ((_ pid: Int32, _ bundleID: String?) -> Void)?
     var onMenuBarWindowListChanged: (() -> Void)?
+    var onWiFiLocationAuthorizationChanged: (() -> Void)?
     var mainToggleFrameProvider: (() -> CGRect?)?
+
+    private var wifiLocationHelper: WiFiLocationAuthorizationHelper?
+    private static var sharedStatusProbeManager: CLLocationManager?
+
+    static func currentWiFiLocationAuthorizationStatus() -> CLAuthorizationStatus {
+        let manager: CLLocationManager
+        if let existing = sharedStatusProbeManager {
+            manager = existing
+        } else {
+            let created = CLLocationManager()
+            sharedStatusProbeManager = created
+            manager = created
+        }
+        return manager.authorizationStatus
+    }
+
+    func wifiLocationAuthorizationStatus() -> CLAuthorizationStatus {
+        wifiLocationHelper?.authorizationStatus ?? Self.currentWiFiLocationAuthorizationStatus()
+    }
+
+    static var isWiFiLocationAuthorized: Bool {
+        let status = currentWiFiLocationAuthorizationStatus()
+        return status == .authorizedAlways || status == .authorized
+    }
+
+    @discardableResult
+    private func ensureWiFiLocationHelper() -> WiFiLocationAuthorizationHelper {
+        if let existing = wifiLocationHelper {
+            return existing
+        }
+        let helper = WiFiLocationAuthorizationHelper()
+        helper.onAuthorizationChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshAndNotifyContext()
+            self.onWiFiLocationAuthorizationChanged?()
+        }
+        wifiLocationHelper = helper
+        return helper
+    }
+
+    func requestWiFiLocationPermission(openSettingsIfDenied: Bool = true) {
+        let helper = ensureWiFiLocationHelper()
+        helper.requestAuthorization(openSettingsIfDenied: openSettingsIfDenied)
+    }
 
     private(set) var currentContext: SystemContextSnapshot = SystemContextSnapshot()
 
@@ -26,19 +107,35 @@ final class SystemMonitorService {
     private var hoverDelayMs: Int = 350
     private var scrollEnabled: Bool = true
     private var quickHideGesture: MenuBarQuickHideModifier = .optionRightClick
+    private var emptyMenuBarClickMode: EmptyMenuBarClickMode = .disabled
     private var needsBatteryCheck: Bool = false
     private var needsMicCheck: Bool = false
     private var needsScreenSharingCheck: Bool = false
+    private var needsWiFiSSIDCheck: Bool = false
+    private var needsTimeScheduleCheck: Bool = false
     private var hideMainStatusIcon: Bool = false
     private var installedQuickHideGesture: MenuBarQuickHideModifier?
+    private(set) var isScreenLocked: Bool = false
+    private(set) var areScreensAsleep: Bool = false
+    private(set) var isSystemAsleep: Bool = false
+    var isSessionInactive: Bool { isScreenLocked || areScreensAsleep || isSystemAsleep }
 
     private var needsContextPolling: Bool {
-        needsBatteryCheck || needsMicCheck || needsScreenSharingCheck
+        needsBatteryCheck || needsMicCheck || needsScreenSharingCheck || needsWiFiSSIDCheck || needsTimeScheduleCheck
+    }
+
+    var isOnBatteryOrLowPower: Bool {
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            return true
+        }
+        return detectBatteryPowerAndPercent().onBattery
     }
 
     private var globalMouseMonitor: Any?
     private var globalScrollMonitor: Any?
     private var globalOptionRightClickMonitor: Any?
+    private var globalEmptyBarLeftClickMonitor: Any?
+    private var themeFollowUpTask: Task<Void, Never>?
     private var hoverWorkItem: DispatchWorkItem?
     private var topologyDebounceTask: Task<Void, Never>?
     private var lastHoverTriggerTime: Date = .distantPast
@@ -68,20 +165,32 @@ final class SystemMonitorService {
         hoverDelayMs: Int,
         scrollEnabled: Bool,
         quickHideGesture: MenuBarQuickHideModifier = .optionRightClick,
+        emptyMenuBarClickMode: EmptyMenuBarClickMode = .disabled,
         needsBatteryCheck: Bool = false,
         needsMicCheck: Bool = false,
         needsScreenSharingCheck: Bool = false,
+        needsWiFiSSIDCheck: Bool = false,
+        needsTimeScheduleCheck: Bool = false,
         hideMainStatusIcon: Bool = false
     ) {
         self.hoverEnabled = hoverEnabled
         self.hoverDelayMs = hoverDelayMs
         self.scrollEnabled = scrollEnabled
         self.quickHideGesture = quickHideGesture
+        self.emptyMenuBarClickMode = emptyMenuBarClickMode
         self.needsBatteryCheck = needsBatteryCheck
         self.needsMicCheck = needsMicCheck
         self.needsScreenSharingCheck = needsScreenSharingCheck
+        self.needsWiFiSSIDCheck = needsWiFiSSIDCheck
+        self.needsTimeScheduleCheck = needsTimeScheduleCheck
         self.hideMainStatusIcon = hideMainStatusIcon
 
+        if needsWiFiSSIDCheck {
+            let helper = ensureWiFiLocationHelper()
+            if helper.authorizationStatus == .notDetermined && NSApp.isActive {
+                helper.requestAuthorization(openSettingsIfDenied: false)
+            }
+        }
         currentContext = captureCurrentContext()
         setupSystemNotifications()
         reconcileEventMonitors()
@@ -93,19 +202,32 @@ final class SystemMonitorService {
         hoverDelayMs: Int,
         scrollEnabled: Bool,
         quickHideGesture: MenuBarQuickHideModifier = .optionRightClick,
+        emptyMenuBarClickMode: EmptyMenuBarClickMode = .disabled,
         needsBatteryCheck: Bool = false,
         needsMicCheck: Bool = false,
         needsScreenSharingCheck: Bool = false,
+        needsWiFiSSIDCheck: Bool = false,
+        needsTimeScheduleCheck: Bool = false,
         hideMainStatusIcon: Bool = false
     ) {
         self.hoverEnabled = hoverEnabled
         self.hoverDelayMs = hoverDelayMs
         self.scrollEnabled = scrollEnabled
         self.quickHideGesture = quickHideGesture
+        self.emptyMenuBarClickMode = emptyMenuBarClickMode
         self.needsBatteryCheck = needsBatteryCheck
         self.needsMicCheck = needsMicCheck
         self.needsScreenSharingCheck = needsScreenSharingCheck
+        let hadWiFiCheck = self.needsWiFiSSIDCheck
+        self.needsWiFiSSIDCheck = needsWiFiSSIDCheck
+        self.needsTimeScheduleCheck = needsTimeScheduleCheck
         self.hideMainStatusIcon = hideMainStatusIcon
+        if needsWiFiSSIDCheck && !hadWiFiCheck {
+            let helper = ensureWiFiLocationHelper()
+            if helper.authorizationStatus == .notDetermined && NSApp.isActive {
+                helper.requestAuthorization(openSettingsIfDenied: false)
+            }
+        }
         reconcileEventMonitors()
         reconcilePollingTimer()
     }
@@ -115,6 +237,8 @@ final class SystemMonitorService {
         hoverWorkItem = nil
         topologyDebounceTask?.cancel()
         topologyDebounceTask = nil
+        themeFollowUpTask?.cancel()
+        themeFollowUpTask = nil
         pollingTimer?.invalidate()
         pollingTimer = nil
         windowWatchTimer?.invalidate()
@@ -136,6 +260,10 @@ final class SystemMonitorService {
             NSEvent.removeMonitor(r)
             globalOptionRightClickMonitor = nil
         }
+        if let l = globalEmptyBarLeftClickMonitor {
+            NSEvent.removeMonitor(l)
+            globalEmptyBarLeftClickMonitor = nil
+        }
         installedQuickHideGesture = nil
         for obs in observers {
             NotificationCenter.default.removeObserver(obs)
@@ -146,7 +274,7 @@ final class SystemMonitorService {
     }
 
     func captureCurrentContext() -> SystemContextSnapshot {
-        let onBattery = needsBatteryCheck ? detectBatteryPower() : false
+        let powerInfo: (onBattery: Bool, percent: Int) = needsBatteryCheck ? detectBatteryPowerAndPercent() : (false, 100)
         let isDark = detectDarkMode()
         let screens = NSScreen.screens
         let hasBuiltIn = screens.contains { screen in
@@ -160,16 +288,33 @@ final class SystemMonitorService {
         let micActive = needsMicCheck ? detectMicrophoneActive() : false
         let front = NSWorkspace.shared.frontmostApplication
         let screenSharing = needsScreenSharingCheck ? detectScreenSharingActive(frontmost: front) : false
+        let wifiSSID = needsWiFiSSIDCheck ? detectCurrentWiFiSSID() : nil
+        let calComps = Calendar.current.dateComponents([.hour, .minute], from: Date())
+        let minuteOfDay = (calComps.hour ?? 0) * 60 + (calComps.minute ?? 0)
         return SystemContextSnapshot(
-            isOnBattery: onBattery,
+            isOnBattery: powerInfo.onBattery,
             isDarkMode: isDark,
             screenCount: screens.count,
             hasBuiltInDisplay: hasBuiltIn,
             isMicrophoneActive: micActive,
             isScreenSharingActive: screenSharing,
             frontmostBundleIdentifier: front?.bundleIdentifier,
-            frontmostAppName: front?.localizedName
+            frontmostAppName: front?.localizedName,
+            batteryPercent: powerInfo.percent,
+            currentWiFiSSID: wifiSSID,
+            currentMinuteOfDay: minuteOfDay
         )
+    }
+
+    private func notifySessionStateChanged(wasInactive: Bool) {
+        let nowInactive = isSessionInactive
+        guard nowInactive != wasInactive else { return }
+        reconcilePollingTimer()
+        onSessionActivityChanged?(nowInactive)
+        if !nowInactive {
+            refreshAndNotifyContext()
+            scheduleTwoPhaseTopologySettle()
+        }
     }
 
     private func refreshAndNotifyContext() {
@@ -222,9 +367,68 @@ final class SystemMonitorService {
         )
 
         observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.isSystemAsleep = true
+                    self.notifySessionStateChanged(wasInactive: was)
+                }
+            }
+        )
+
+        observers.append(
             wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    self?.scheduleTwoPhaseTopologySettle()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.isSystemAsleep = false
+                    self.notifySessionStateChanged(wasInactive: was)
+                    self.scheduleTwoPhaseTopologySettle()
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.areScreensAsleep = true
+                    self.notifySessionStateChanged(wasInactive: was)
+                }
+            }
+        )
+
+        observers.append(
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.areScreensAsleep = false
+                    self.notifySessionStateChanged(wasInactive: was)
+                }
+            }
+        )
+
+        let distCenter = DistributedNotificationCenter.default()
+        observers.append(
+            distCenter.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.isScreenLocked = true
+                    self.notifySessionStateChanged(wasInactive: was)
+                }
+            }
+        )
+        observers.append(
+            distCenter.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let was = self.isSessionInactive
+                    self.isScreenLocked = false
+                    self.notifySessionStateChanged(wasInactive: was)
                 }
             }
         )
@@ -251,7 +455,16 @@ final class SystemMonitorService {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in self?.refreshAndNotifyContext() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshAndNotifyContext()
+                    self.themeFollowUpTask?.cancel()
+                    self.themeFollowUpTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                        self?.refreshAndNotifyContext()
+                    }
+                }
             }
         )
 
@@ -345,7 +558,7 @@ final class SystemMonitorService {
     }
 
     private func reconcilePollingTimer() {
-        if needsContextPolling {
+        if needsContextPolling && !isSessionInactive {
             guard pollingTimer == nil else { return }
             let contextTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshAndNotifyContext() }
@@ -379,7 +592,8 @@ final class SystemMonitorService {
     private func reconcileEventMonitors() {
         if hoverEnabled {
             if globalMouseMonitor == nil {
-                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                    if SyntheticEventTag.isDouhuaSynthetic(event) { return }
                     let mouseLoc = NSEvent.mouseLocation
                     let inTopBand = Self.isPointInTopMenuStripBand(mouseLoc)
                     if Thread.isMainThread {
@@ -411,6 +625,7 @@ final class SystemMonitorService {
         if scrollEnabled {
             if globalScrollMonitor == nil {
                 globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+                    if SyntheticEventTag.isDouhuaSynthetic(event) { return }
                     // Ignore trackpad/Magic Mouse momentum inertia so leftover webpage scrolling
                     // does not accidentally reveal the hidden menu bar.
                     guard event.momentumPhase.isEmpty else { return }
@@ -437,6 +652,7 @@ final class SystemMonitorService {
                 let activeGesture = quickHideGesture
                 installedQuickHideGesture = activeGesture
                 globalOptionRightClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] event in
+                    if SyntheticEventTag.isDouhuaSynthetic(event) { return }
                     let flags = event.modifierFlags
                     guard activeGesture.matches(
                         command: flags.contains(.command),
@@ -460,6 +676,24 @@ final class SystemMonitorService {
                 globalOptionRightClickMonitor = nil
             }
             installedQuickHideGesture = nil
+        }
+
+        if emptyMenuBarClickMode != .disabled {
+            if globalEmptyBarLeftClickMonitor == nil {
+                globalEmptyBarLeftClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                    if SyntheticEventTag.isDouhuaSynthetic(event) { return }
+                    guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return }
+                    let loc = NSEvent.mouseLocation
+                    guard Self.isPointInTopMenuStripBand(loc) else { return }
+                    let clickCount = event.clickCount
+                    Task { @MainActor [weak self] in
+                        self?.onMenuBarLeftClick?(loc, clickCount)
+                    }
+                }
+            }
+        } else if let l = globalEmptyBarLeftClickMonitor {
+            NSEvent.removeMonitor(l)
+            globalEmptyBarLeftClickMonitor = nil
         }
     }
 
@@ -505,7 +739,11 @@ final class SystemMonitorService {
             self.onMenuBarHoverTriggered?(latestLoc)
         }
         hoverWorkItem = work
-        let delay = Double(max(220, hoverDelayMs)) / 1000.0
+        let clampedDelayMs = min(
+            max(hoverDelayMs, DouhuaBarSettings.hoverTriggerDelayRange.lowerBound),
+            DouhuaBarSettings.hoverTriggerDelayRange.upperBound
+        )
+        let delay = Double(clampedDelayMs) / 1000.0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
@@ -566,26 +804,77 @@ final class SystemMonitorService {
         return inVerticalBand && inRightHalf
     }
 
-    private func detectBatteryPower() -> Bool {
+    private func detectBatteryPowerAndPercent() -> (onBattery: Bool, percent: Int) {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return false
+            return (false, 100)
         }
+        var onBattery = false
+        var bestPercent = 100
         for ps in sources {
-            if let desc = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any],
-               let state = desc[kIOPSPowerSourceStateKey as String] as? String {
-                if state == kIOPSBatteryPowerValue {
-                    return true
+            if let desc = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any] {
+                if let state = desc[kIOPSPowerSourceStateKey as String] as? String,
+                   state == kIOPSBatteryPowerValue {
+                    onBattery = true
+                }
+                if let current = desc[kIOPSCurrentCapacityKey as String] as? Double,
+                   let maxCap = desc[kIOPSMaxCapacityKey as String] as? Double,
+                   maxCap > 0 {
+                    bestPercent = min(100, max(0, Int(((current / maxCap) * 100.0).rounded())))
                 }
             }
         }
-        return false
+        return (onBattery, bestPercent)
     }
 
+    /// Reads the authoritative global `AppleInterfaceStyle` preference first so `.accessory` agents
+    /// receive accurate dark/light transitions synchronously on `AppleInterfaceThemeChangedNotification`.
     private func detectDarkMode() -> Bool {
+        if let rawStyle = CFPreferencesCopyAppValue("AppleInterfaceStyle" as CFString, kCFPreferencesAnyApplication) {
+            if let style = rawStyle as? String {
+                return style.caseInsensitiveCompare("Dark") == .orderedSame
+            }
+            return false
+        }
         let appearance = NSApp.effectiveAppearance
         let match = appearance.bestMatch(from: [.darkAqua, .aqua])
         return match == .darkAqua
+    }
+
+    /// Dynamically reads active Wi-Fi SSID via CoreWLAN ONLY when an enabled `.wifiSSID` trigger exists
+    /// and Location Services authorization has been granted (required by macOS 14+).
+    private func detectCurrentWiFiSSID() -> String? {
+        let status = wifiLocationAuthorizationStatus()
+        guard status == .authorizedAlways || status == .authorized else { return nil }
+        _ = dlopen("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN", RTLD_LAZY)
+        guard let clientClass = NSClassFromString("CWWiFiClient") as? NSObject.Type else {
+            return nil
+        }
+        let sharedSel = NSSelectorFromString("sharedWiFiClient")
+        guard clientClass.responds(to: sharedSel),
+              let clientObj = clientClass.perform(sharedSel)?.takeUnretainedValue() as? NSObject else {
+            return nil
+        }
+        let ssidSel = NSSelectorFromString("ssid")
+        let ifaceSel = NSSelectorFromString("interface")
+        if clientObj.responds(to: ifaceSel),
+           let ifaceObj = clientObj.perform(ifaceSel)?.takeUnretainedValue() as? NSObject,
+           ifaceObj.responds(to: ssidSel),
+           let ssid = ifaceObj.perform(ssidSel)?.takeUnretainedValue() as? String,
+           !ssid.isEmpty {
+            return ssid
+        }
+        let interfacesSel = NSSelectorFromString("interfaces")
+        if clientObj.responds(to: interfacesSel),
+           let interfaces = clientObj.perform(interfacesSel)?.takeUnretainedValue() as? NSSet {
+            for case let ifaceObj as NSObject in interfaces where ifaceObj.responds(to: ssidSel) {
+                if let ssid = ifaceObj.perform(ssidSel)?.takeUnretainedValue() as? String,
+                   !ssid.isEmpty {
+                    return ssid
+                }
+            }
+        }
+        return nil
     }
 
     private func detectMicrophoneActive() -> Bool {

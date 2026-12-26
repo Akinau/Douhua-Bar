@@ -214,6 +214,12 @@ private struct SettingsRootView: View {
                     TextField(l10n.searchSidebarPlaceholder, text: $sidebarQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
+                        .onChange(of: sidebarQuery) { _, _ in
+                            let tabs = filteredTabs
+                            if let first = tabs.first, !tabs.contains(selectedTab) {
+                                selectedTab = first
+                            }
+                        }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -524,6 +530,17 @@ private struct GeneralTabView: View {
                             .onChange(of: appState.settings.hideMainStatusIcon) { _, _ in appState.saveSettings() }
                     }
 
+                    HStack {
+                        Spacer()
+                        Button {
+                            appState.recoverAndResetMainStatusIcon()
+                        } label: {
+                            Label(l10n.resetMainIconPositionBtn, systemImage: "scope")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .controlSize(.small)
+                    }
+
                     Divider().opacity(0.3)
 
                     HStack {
@@ -717,6 +734,35 @@ private struct GeneralTabView: View {
                     Toggle(l10n.showForUpdatesToggle, isOn: $appState.settings.showForUpdates.isEnabled)
                         .onChange(of: appState.settings.showForUpdates.isEnabled) { _, _ in appState.saveSettings() }
 
+                    if appState.settings.showForUpdates.isEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle(l10n.visualBadgeDiffToggle, isOn: $appState.settings.showForUpdates.enableVisualBadgeDiff)
+                                .font(.system(size: 12.5))
+                                .onChange(of: appState.settings.showForUpdates.enableVisualBadgeDiff) { _, _ in appState.saveSettings() }
+                            Text(l10n.visualBadgeDiffDesc)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            if appState.settings.showForUpdates.enableVisualBadgeDiff {
+                                HStack(spacing: 10) {
+                                    Text(l10n.visualDiffThresholdLabel)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: $appState.settings.showForUpdates.visualDifferenceThresholdPercent,
+                                        in: 0.5...15.0,
+                                        step: 0.5
+                                    )
+                                    .onChange(of: appState.settings.showForUpdates.visualDifferenceThresholdPercent) { _, _ in appState.scheduleSave() }
+                                    Text(String(format: "%.1f%%", appState.settings.showForUpdates.visualDifferenceThresholdPercent))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 46, alignment: .trailing)
+                                }
+                            }
+                        }
+                        .padding(.leading, 18)
+                    }
+
                     Toggle(l10n.hoverTriggerToggle, isOn: $appState.settings.enableHoverTrigger)
                         .onChange(of: appState.settings.enableHoverTrigger) { _, _ in appState.saveSettings() }
 
@@ -733,7 +779,7 @@ private struct GeneralTabView: View {
                                         appState.scheduleSave()
                                     }
                                 ),
-                                in: 60...1000,
+                                in: Double(DouhuaBarSettings.hoverTriggerDelayRange.lowerBound)...Double(DouhuaBarSettings.hoverTriggerDelayRange.upperBound),
                                 step: 20
                             )
                             Text("\(String(appState.settings.hoverTriggerDelayMs)) ms")
@@ -746,6 +792,58 @@ private struct GeneralTabView: View {
 
                     Toggle(l10n.scrollTriggerToggle, isOn: $appState.settings.enableScrollTrigger)
                         .onChange(of: appState.settings.enableScrollTrigger) { _, _ in appState.saveSettings() }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(l10n.emptyMenuBarClickTitle)
+                            Spacer()
+                            Picker("", selection: $appState.settings.emptyMenuBarClickMode) {
+                                Text(l10n.emptyClickDisabled).tag(EmptyMenuBarClickMode.disabled)
+                                Text(l10n.emptyClickSingle).tag(EmptyMenuBarClickMode.singleClick)
+                                Text(l10n.emptyClickDouble).tag(EmptyMenuBarClickMode.doubleClick)
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
+                            .onChange(of: appState.settings.emptyMenuBarClickMode) { _, _ in appState.saveSettings() }
+                        }
+                        Text(l10n.emptyMenuBarClickDesc)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(l10n.bigScreenAutoExpandTitle, isOn: $appState.settings.showHiddenItemsOnBigScreen)
+                            .onChange(of: appState.settings.showHiddenItemsOnBigScreen) { _, _ in appState.saveSettings() }
+                        if appState.settings.showHiddenItemsOnBigScreen {
+                            HStack(spacing: 10) {
+                                Text(l10n.bigScreenMinWidthLabel)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                Slider(
+                                    value: $appState.settings.bigScreenMinWidth,
+                                    in: 1440...3840,
+                                    step: 60
+                                )
+                                .onChange(of: appState.settings.bigScreenMinWidth) { _, _ in appState.scheduleSave() }
+                                Text("\(Int(appState.settings.bigScreenMinWidth)) pt")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 58, alignment: .trailing)
+                            }
+                            .padding(.leading, 18)
+                        }
+                        Text(l10n.bigScreenAutoExpandDesc)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(l10n.overflowAutoFallbackTitle, isOn: $appState.settings.autoFallbackToFloatingBarOnOverflow)
+                            .onChange(of: appState.settings.autoFallbackToFloatingBarOnOverflow) { _, _ in appState.saveSettings() }
+                        Text(l10n.overflowAutoFallbackDesc)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
 
                     Toggle(l10n.hideShownWhenRevealingToggle, isOn: $appState.settings.hideShownItemsWhenRevealingHidden)
                         .onChange(of: appState.settings.hideShownItemsWhenRevealingHidden) { _, _ in appState.saveSettings() }
@@ -884,6 +982,38 @@ private struct MenuBarLivePreviewOrganizerTab: View {
 
                 // REAL-TIME TOP MENU BAR VISUAL PREVIEW
                 LiveMenuBarSimulatedPreview(appState: appState)
+
+                if appState.settings.hideMainStatusIcon {
+                    HStack(spacing: 10) {
+                        Image(systemName: "eye.slash.fill")
+                            .foregroundStyle(.orange)
+                        Text(l10n.mainIconHiddenBannerText)
+                            .font(.system(size: 11.5))
+                        Spacer()
+                        Button(l10n.showMainIconNowBtn) {
+                            appState.recoverAndResetMainStatusIcon()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else if !appState.separatorEngine.isMainToggleVisiblyOnscreen() {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(l10n.mainIconCrowdedBannerText)
+                            .font(.system(size: 11.5))
+                        Spacer()
+                        Button(l10n.resetMainIconPositionBtn) {
+                            appState.recoverAndResetMainStatusIcon()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
 
                 // Action & Profile Toolbar
                 HStack(spacing: 10) {
@@ -1102,7 +1232,7 @@ private struct MenuBarLivePreviewOrganizerTab: View {
 
                     ForEach(appState.settings.activeProfile.groups) { group in
                         HStack(spacing: 8) {
-                            Image(systemName: group.iconName)
+                            Image(systemName: group.pinAsMenuBarFolder ? group.folderIconSymbol : group.iconName)
                                 .foregroundStyle(Color.accentColor)
                             Text(group.name)
                                 .font(.system(size: 12.5, weight: .medium))
@@ -1110,6 +1240,21 @@ private struct MenuBarLivePreviewOrganizerTab: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            Toggle(l10n.subBarPinFolderToggle, isOn: Binding(
+                                get: { group.pinAsMenuBarFolder },
+                                set: { enabled in
+                                    if let pIdx = appState.settings.profiles.firstIndex(where: { $0.id == appState.settings.activeProfileId }),
+                                       let gIdx = appState.settings.profiles[pIdx].groups.firstIndex(where: { $0.id == group.id }) {
+                                        appState.settings.profiles[pIdx].groups[gIdx].pinAsMenuBarFolder = enabled
+                                        appState.saveSettings()
+                                    }
+                                }
+                            ))
+                            .font(.system(size: 11))
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .help(l10n.subBarPinFolderDesc)
+
                             Button(role: .destructive) {
                                 appState.deleteGroupFromActiveProfile(id: group.id)
                             } label: {
@@ -1183,6 +1328,58 @@ private struct MenuBarLivePreviewOrganizerTab: View {
                 }
                 .padding(14)
                 .douhuaGlass(cornerRadius: 14)
+
+                // Control Center Native System Modules Quick Toggle Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label(l10n.systemModulesManageTitle, systemImage: "switch.2")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Spacer()
+                        Button(l10n.systemModulesRestoreBtn) {
+                            appState.restoreJournaledSystemModules()
+                        }
+                        .controlSize(.small)
+                        Button(l10n.openSystemMenuBarSettingsBtn) {
+                            appState.systemMenuBarPrefs.openSystemMenuBarSettings()
+                        }
+                        .controlSize(.small)
+                    }
+                    Text(l10n.systemModulesManageDesc)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 8)], spacing: 8) {
+                        ForEach(appState.managedSystemModules, id: \.info.id) { entry in
+                            HStack(spacing: 6) {
+                                Image(systemName: entry.info.sfSymbolName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(entry.isVisible ? Color.accentColor : .secondary)
+                                    .frame(width: 16)
+                                Text(l10n.disabledSystemModuleTitle(entry.info.localizedKey))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Toggle("", isOn: Binding(
+                                    get: { entry.isVisible },
+                                    set: { newVal in
+                                        appState.setSystemModuleVisible(moduleKey: entry.info.moduleKey, isVisible: newVal)
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+                .padding(14)
+                .douhuaGlass(cornerRadius: 14)
+                .onAppear {
+                    appState.refreshManagedSystemModules()
+                }
 
                 // Menu Bar Item Spacing Customizer (NSStatusItemSpacing)
                 VStack(alignment: .leading, spacing: 8) {
@@ -1276,8 +1473,25 @@ private struct LiveMenuBarSimulatedPreview: View {
                     Spacer()
 
                     // Right status items strip (always rendered in crisp light-on-dark polarity matching the dark simulated bar)
-                    let _ = appState.lastScanDate
+                    let _ = appState.snapshotRevision
                     let hasLiveClock = shownItems.contains { $0.key.axIdentifier == "ControlCenter.Clock" }
+                    let mainToggleMinX: Double? = {
+                        guard !appState.settings.hideMainStatusIcon,
+                              let m = appState.separatorEngine.currentBoundaries().mainToggleMinX,
+                              ScreenMenuBarBounds.isOnscreen(CodableRect(x: m, y: 0, width: 24, height: 24)) else {
+                            return nil
+                        }
+                        return m
+                    }()
+                    let previewShown = Array(shownItems.prefix(14))
+                    let leftOfMainToggle: [MenuBarItemSnapshot] = {
+                        guard let mainToggleMinX else { return [] }
+                        return previewShown.filter { !$0.isOffscreen && $0.bounds.midX < mainToggleMinX - 2.0 }
+                    }()
+                    let rightOfMainToggle: [MenuBarItemSnapshot] = {
+                        guard let mainToggleMinX else { return previewShown }
+                        return previewShown.filter { $0.isOffscreen || $0.bounds.midX >= mainToggleMinX - 2.0 }
+                    }()
                     HStack(spacing: 8) {
                         if appState.displayMode != .collapsed {
                             ForEach(hiddenItems.prefix(12)) { item in
@@ -1295,27 +1509,25 @@ private struct LiveMenuBarSimulatedPreview: View {
                                 .foregroundStyle(.white.opacity(0.6))
                         }
 
-                        if !appState.settings.hideMainStatusIcon {
-                            if appState.isFocusModeActive {
-                                Image(systemName: "moon.fill")
-                                    .font(.system(size: 12, weight: .semibold))
-                            } else {
-                                switch appState.settings.mainIconStyle {
-                                case .custom:
-                                    let custom = appState.settings.customMainIconText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    Text(custom.isEmpty ? "豆" : String(custom.prefix(4)))
-                                        .font(.system(size: 11, weight: .semibold))
-                                case .douhuaBowl:
-                                    Image(systemName: "cup.and.saucer.fill")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                default:
-                                    Image(systemName: appState.settings.mainIconStyle.sfSymbolName(isExpanded: appState.displayMode != .collapsed))
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                            }
+                        if mainToggleMinX == nil && !appState.settings.hideMainStatusIcon {
+                            mainTogglePreviewIcon()
                         }
 
-                        ForEach(shownItems.prefix(14)) { item in
+                        ForEach(leftOfMainToggle) { item in
+                            let img = appState.icon(for: item)
+                            Image(nsImage: img)
+                                .renderingMode(img.isTemplate ? .template : .original)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(height: 17)
+                        }
+
+                        if mainToggleMinX != nil && !appState.settings.hideMainStatusIcon {
+                            mainTogglePreviewIcon()
+                        }
+
+                        ForEach(rightOfMainToggle) { item in
                             let img = appState.icon(for: item)
                             Image(nsImage: img)
                                 .renderingMode(img.isTemplate ? .template : .original)
@@ -1342,6 +1554,27 @@ private struct LiveMenuBarSimulatedPreview: View {
         }
         .padding(12)
         .douhuaGlass(cornerRadius: 14)
+    }
+
+    @ViewBuilder
+    private func mainTogglePreviewIcon() -> some View {
+        if appState.isFocusModeActive {
+            Image(systemName: "moon.fill")
+                .font(.system(size: 12, weight: .semibold))
+        } else {
+            switch appState.settings.mainIconStyle {
+            case .custom:
+                let custom = appState.settings.customMainIconText.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(custom.isEmpty ? "豆" : String(custom.prefix(4)))
+                    .font(.system(size: 11, weight: .semibold))
+            case .douhuaBowl:
+                Image(systemName: "cup.and.saucer.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+            default:
+                Image(systemName: appState.settings.mainIconStyle.sfSymbolName(isExpanded: appState.displayMode != .collapsed))
+                    .font(.system(size: 12, weight: .semibold))
+            }
+        }
     }
 
     @ViewBuilder
@@ -1485,7 +1718,7 @@ private struct MenuBarStripItemChip: View {
     var appState: AppState
 
     var body: some View {
-        let _ = appState.lastScanDate
+        let _ = appState.snapshotRevision
         let l10n = appState.l10n
         let liveSnap = appState.liveSnapshotIfAvailable(for: item)
         let isUltraWideSystemClock = (item.key.axIdentifier == "ControlCenter.Clock") && ((liveSnap?.size.width ?? 0) > 68)
@@ -1570,7 +1803,9 @@ private struct DouhuaBarTabView: View {
 
     var body: some View {
         let l10n = appState.l10n
-        let previewItems = appState.items.filter { $0.section != .alwaysShown }
+        let previewItems = appState.settings.activeProfile.sortItems(
+            appState.items.filter { $0.section != .alwaysShown }
+        )
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -1630,12 +1865,16 @@ private struct DouhuaBarTabView: View {
                                             .padding(.horizontal, 4)
                                     }
                                 } else {
+                                    let _ = appState.snapshotRevision
                                     ForEach(previewItems.prefix(8)) { item in
                                         let snap = appState.liveSnapshotIfAvailable(for: item)
-                                        Image(nsImage: appState.icon(for: item))
+                                        let previewIcon = appState.icon(for: item)
+                                        Image(nsImage: previewIcon)
                                             .resizable()
+                                            .renderingMode(previewIcon.isTemplate ? .template : .original)
                                             .interpolation(.high)
                                             .aspectRatio(contentMode: .fit)
+                                            .foregroundStyle(.primary)
                                             .frame(
                                                 maxWidth: snap != nil ? 96 : max(18, appState.settings.floatingBarIconSize * 0.78),
                                                 maxHeight: max(18, appState.settings.floatingBarIconSize * 0.78)
@@ -1738,6 +1977,11 @@ private struct DouhuaBarTabView: View {
         .onAppear {
             glassTintColor = Color.fromHex(appState.settings.floatingBarTintHex)
         }
+        .onChange(of: appState.settings.floatingBarTintHex) { _, newHex in
+            if glassTintColor.toHexString()?.caseInsensitiveCompare(newHex) != .orderedSame {
+                glassTintColor = Color.fromHex(newHex)
+            }
+        }
     }
 }
 
@@ -1813,6 +2057,20 @@ private struct StylingTabView: View {
 
                     Toggle(l10n.menuBarStylingBorder, isOn: $appState.settings.menuBarStyling.showBorderHighlight)
                         .onChange(of: appState.settings.menuBarStyling.showBorderHighlight) { _, _ in appState.saveSettings() }
+
+                    Divider().opacity(0.3)
+
+                    Toggle(l10n.roundTopCornersTitle, isOn: $appState.settings.menuBarStyling.roundTopScreenCorners)
+                        .onChange(of: appState.settings.menuBarStyling.roundTopScreenCorners) { _, _ in appState.saveSettings() }
+
+                    if appState.settings.menuBarStyling.roundTopScreenCorners {
+                        HStack {
+                            Text("\(l10n.roundTopCornersRadiusLabel): \(Int(appState.settings.menuBarStyling.screenCornerRadius)) pt")
+                                .frame(width: 150, alignment: .leading)
+                            Slider(value: $appState.settings.menuBarStyling.screenCornerRadius, in: 6...28, step: 1)
+                                .onChange(of: appState.settings.menuBarStyling.screenCornerRadius) { _, _ in appState.scheduleSave() }
+                        }
+                    }
                 }
                 .padding(16)
                 .douhuaGlass(cornerRadius: 14)
@@ -1821,6 +2079,11 @@ private struct StylingTabView: View {
         }
         .onAppear {
             barTintColor = Color.fromHex(appState.settings.menuBarStyling.tintHex)
+        }
+        .onChange(of: appState.settings.menuBarStyling.tintHex) { _, newHex in
+            if barTintColor.toHexString()?.caseInsensitiveCompare(newHex) != .orderedSame {
+                barTintColor = Color.fromHex(newHex)
+            }
         }
     }
 }
@@ -1835,6 +2098,13 @@ private struct AutomationTabView: View {
     @State private var newActionChoice: ActionChoice = .switchProfile
     @State private var newAppBundleID: String = "us.zoom.xos"
     @State private var newAppDisplayName: String = "Zoom"
+    @State private var newWiFiSSID: String = ""
+    @State private var newBatteryPercent: Int = 25
+    @State private var newStartHour: Int = 22
+    @State private var newStartMinuteStep: Int = 0
+    @State private var newEndHour: Int = 7
+    @State private var newEndMinuteStep: Int = 0
+    @State private var newRestorationPolicy: TriggerRestorationPolicy = .restorePrevious
     @State private var newTargetProfileID: UUID?
 
     private enum ActionChoice: String, CaseIterable, Identifiable {
@@ -1851,7 +2121,7 @@ private struct AutomationTabView: View {
     }
 
     private enum ConditionChoice: String, CaseIterable, Identifiable {
-        case batteryPower, acPower, darkMode, lightMode, builtInOnly, externalDisplay, microphoneActive, screenSharingActive, frontmostApp
+        case batteryPower, acPower, darkMode, lightMode, builtInOnly, externalDisplay, microphoneActive, screenSharingActive, frontmostApp, wifiSSID, batteryBelow, timeSchedule
         var id: String { rawValue }
         func label(_ l10n: L10n) -> String {
             switch self {
@@ -1864,6 +2134,9 @@ private struct AutomationTabView: View {
             case .microphoneActive: return l10n.triggerConditionSummary(.microphoneActive)
             case .screenSharingActive: return l10n.triggerConditionSummary(.screenSharingActive)
             case .frontmostApp: return l10n.triggerConditionSummary(.frontmostApp(bundleIdentifier: "", appName: "App"))
+            case .wifiSSID: return l10n.triggerCondWiFiSSID
+            case .batteryBelow: return l10n.triggerCondBatteryBelow
+            case .timeSchedule: return l10n.triggerCondTimeSchedule
             }
         }
     }
@@ -1954,6 +2227,14 @@ private struct AutomationTabView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Picker("", selection: $trigger.restorationPolicy) {
+                                Text(l10n.triggerRestoreKeepApplied).tag(TriggerRestorationPolicy.keepApplied)
+                                Text(l10n.triggerRestorePrevious).tag(TriggerRestorationPolicy.restorePrevious)
+                            }
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(width: 140)
+                            .onChange(of: trigger.restorationPolicy) { _, _ in appState.saveSettings() }
                             Button(role: .destructive) {
                                 let tid = trigger.id
                                 appState.settings.triggers.removeAll { $0.id == tid }
@@ -1987,7 +2268,62 @@ private struct AutomationTabView: View {
                             TextField("App", text: $newAppDisplayName)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 75)
+                        } else if newConditionChoice == .wifiSSID {
+                            TextField(l10n.triggerWiFiPlaceholder, text: $newWiFiSSID)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 160)
+                        } else if newConditionChoice == .batteryBelow {
+                            Stepper("\(newBatteryPercent)%", value: $newBatteryPercent, in: 5...95, step: 5)
+                                .frame(width: 110)
+                        } else if newConditionChoice == .timeSchedule {
+                            HStack(spacing: 4) {
+                                Text(l10n.triggerStartTimeLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: $newStartHour) {
+                                    ForEach(0..<24, id: \.self) { h in
+                                        Text(String(format: "%02d", h)).tag(h)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 56)
+                                Text(":")
+                                Picker("", selection: $newStartMinuteStep) {
+                                    ForEach([0, 15, 30, 45], id: \.self) { m in
+                                        Text(String(format: "%02d", m)).tag(m)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 56)
+                            }
+                            HStack(spacing: 4) {
+                                Text(l10n.triggerEndTimeLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: $newEndHour) {
+                                    ForEach(0..<24, id: \.self) { h in
+                                        Text(String(format: "%02d", h)).tag(h)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 56)
+                                Text(":")
+                                Picker("", selection: $newEndMinuteStep) {
+                                    ForEach([0, 15, 30, 45], id: \.self) { m in
+                                        Text(String(format: "%02d", m)).tag(m)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 56)
+                            }
                         }
+
+                        Picker("", selection: $newRestorationPolicy) {
+                            Text(l10n.triggerRestoreKeepApplied).tag(TriggerRestorationPolicy.keepApplied)
+                            Text(l10n.triggerRestorePrevious).tag(TriggerRestorationPolicy.restorePrevious)
+                        }
+                        .labelsHidden()
+                        .frame(width: 140)
 
                         Picker("", selection: $newActionChoice) {
                             let fallbackID = appState.settings.profiles.first?.id ?? UUID()
@@ -2014,7 +2350,16 @@ private struct AutomationTabView: View {
                         Button(l10n.addBtn) {
                             let name = newTriggerName.trimmingCharacters(in: .whitespacesAndNewlines)
                             let trimmedBundleID = newAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedSSID = newWiFiSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let startTotal = newStartHour * 60 + newStartMinuteStep
+                            let endTotal = newEndHour * 60 + newEndMinuteStep
                             if newConditionChoice == .frontmostApp && trimmedBundleID.isEmpty {
+                                return
+                            }
+                            if newConditionChoice == .wifiSSID && trimmedSSID.isEmpty {
+                                return
+                            }
+                            if newConditionChoice == .timeSchedule && startTotal == endTotal {
                                 return
                             }
                             let targetID = newTargetProfileID ?? appState.settings.profiles.first?.id ?? appState.settings.activeProfileId
@@ -2028,6 +2373,9 @@ private struct AutomationTabView: View {
                             case .microphoneActive: .microphoneActive
                             case .screenSharingActive: .screenSharingActive
                             case .frontmostApp: .frontmostApp(bundleIdentifier: trimmedBundleID, appName: newAppDisplayName)
+                            case .wifiSSID: .wifiSSID(ssid: trimmedSSID)
+                            case .batteryBelow: .batteryBelow(percent: newBatteryPercent)
+                            case .timeSchedule: .timeSchedule(startMinutes: startTotal, endMinutes: endTotal)
                             }
                             let action: TriggerAction = switch newActionChoice {
                             case .switchProfile: .switchProfile(profileId: targetID)
@@ -2040,17 +2388,67 @@ private struct AutomationTabView: View {
                                     name: name.isEmpty ? l10n.triggerConditionSummary(cond) : name,
                                     isEnabled: true,
                                     condition: cond,
-                                    action: action
+                                    action: action,
+                                    restorationPolicy: newRestorationPolicy
                                 )
                             )
                             appState.saveSettings()
+                            if newConditionChoice == .wifiSSID && !appState.isWiFiLocationAuthorized {
+                                appState.requestOrOpenWiFiLocationPermission()
+                            }
                             newTriggerName = ""
+                            newWiFiSSID = ""
                         }
-                        .disabled(newConditionChoice == .frontmostApp && newAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(
+                            (newConditionChoice == .frontmostApp && newAppBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                || (newConditionChoice == .wifiSSID && newWiFiSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                || (newConditionChoice == .timeSchedule && (newStartHour * 60 + newStartMinuteStep) == (newEndHour * 60 + newEndMinuteStep))
+                        )
+                    }
+
+                    if newConditionChoice == .timeSchedule && (newStartHour * 60 + newStartMinuteStep) == (newEndHour * 60 + newEndMinuteStep) {
+                        Label(l10n.triggerScheduleSameTimeWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    let hasEnabledWiFiTrigger = appState.settings.triggers.contains {
+                        guard $0.isEnabled else { return false }
+                        if case .wifiSSID = $0.condition { return true }
+                        return false
+                    }
+                    if (newConditionChoice == .wifiSSID || hasEnabledWiFiTrigger) && !appState.isWiFiLocationAuthorized {
+                        HStack(spacing: 10) {
+                            Label(l10n.wifiLocationPermissionNotice, systemImage: "location.slash.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button(appState.isWiFiLocationDenied ? l10n.wifiLocationOpenSettingsBtn : l10n.wifiLocationAuthorizeBtn) {
+                                appState.requestOrOpenWiFiLocationPermission()
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                 }
                 .padding(16)
                 .douhuaGlass(cornerRadius: 14)
+                .onAppear {
+                    let hasEnabledWiFiTrigger = appState.settings.triggers.contains {
+                        guard $0.isEnabled else { return false }
+                        if case .wifiSSID = $0.condition { return true }
+                        return false
+                    }
+                    if newConditionChoice == .wifiSSID || hasEnabledWiFiTrigger {
+                        appState.refreshWiFiLocationAuthorizationStatus()
+                    }
+                }
+                .onChange(of: newConditionChoice) { _, choice in
+                    if choice == .wifiSSID {
+                        appState.refreshWiFiLocationAuthorizationStatus()
+                    }
+                }
             }
             .padding(22)
         }
@@ -2092,15 +2490,9 @@ private struct HotkeysTabView: View {
 
     var body: some View {
         let l10n = appState.l10n
-        let bindings: [(id: String, combo: ShortcutKeyCombo)] = [
-            ("commandBar", appState.settings.commandBarHotkey),
-            ("toggleHidden", appState.settings.toggleHiddenHotkey),
-            ("toggleFloatingBar", appState.settings.toggleFloatingBarHotkey),
-            ("toggleOrganize", appState.settings.toggleOrganizeHotkey),
-            ("toggleFocusMode", appState.settings.toggleFocusModeHotkey)
-        ]
-        let conflictingIDs = HotkeyConflictDetector.conflictingIdentifiers(in: bindings)
+        let conflictingIDs = HotkeyConflictDetector.conflictingIdentifiers(in: appState.settings)
             .union(appState.failedHotkeySlots.map { "\($0)" })
+            .union(appState.failedItemHotkeyIDs.map { "item:\($0)" })
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -2137,7 +2529,9 @@ private struct HotkeysTabView: View {
                         combo: Binding(
                             get: { appState.settings.commandBarHotkey },
                             set: { appState.settings.commandBarHotkey = $0; appState.saveSettings() }
-                        )
+                        ),
+                        onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                        onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
                     )
 
                     Divider().opacity(0.3)
@@ -2153,7 +2547,9 @@ private struct HotkeysTabView: View {
                         combo: Binding(
                             get: { appState.settings.toggleHiddenHotkey },
                             set: { appState.settings.toggleHiddenHotkey = $0; appState.saveSettings() }
-                        )
+                        ),
+                        onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                        onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
                     )
 
                     Divider().opacity(0.3)
@@ -2169,7 +2565,9 @@ private struct HotkeysTabView: View {
                         combo: Binding(
                             get: { appState.settings.toggleFloatingBarHotkey },
                             set: { appState.settings.toggleFloatingBarHotkey = $0; appState.saveSettings() }
-                        )
+                        ),
+                        onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                        onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
                     )
 
                     Divider().opacity(0.3)
@@ -2185,7 +2583,9 @@ private struct HotkeysTabView: View {
                         combo: Binding(
                             get: { appState.settings.toggleOrganizeHotkey },
                             set: { appState.settings.toggleOrganizeHotkey = $0; appState.saveSettings() }
-                        )
+                        ),
+                        onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                        onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
                     )
 
                     Divider().opacity(0.3)
@@ -2201,7 +2601,9 @@ private struct HotkeysTabView: View {
                         combo: Binding(
                             get: { appState.settings.toggleFocusModeHotkey },
                             set: { appState.settings.toggleFocusModeHotkey = $0; appState.saveSettings() }
-                        )
+                        ),
+                        onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                        onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
                     )
                 }
                 .padding(16)
@@ -2263,6 +2665,58 @@ private struct HotkeysTabView: View {
                 }
                 .padding(16)
                 .douhuaGlass(cornerRadius: 14)
+
+                // Card 3: Per-Item Direct Global Hotkeys
+                let thirdPartyItems = appState.items
+                    .filter { !$0.isSystemItem }
+                    .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+                if !thirdPartyItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(l10n.perItemHotkeysTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text(l10n.perItemHotkeysDesc)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        ForEach(thirdPartyItems) { item in
+                            let cid = item.key.canonicalID
+                            let iconImg = appState.icon(for: item)
+                            HStack(spacing: 10) {
+                                Image(nsImage: iconImg)
+                                    .resizable()
+                                    .renderingMode(iconImg.isTemplate ? .template : .original)
+                                    .aspectRatio(contentMode: .fit)
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 18, height: 18)
+                                ShortcutRecorderRow(
+                                    title: item.displayName,
+                                    subtitle: item.ownerName,
+                                    pressHint: l10n.perItemHotkeyRecordHint,
+                                    disabledLabel: l10n.shortcutDisabledLabel,
+                                    clearTooltip: l10n.shortcutClearTooltip,
+                                    hasConflict: conflictingIDs.contains("item:\(cid)"),
+                                    conflictHint: l10n.shortcutConflictWarning,
+                                    combo: Binding(
+                                        get: { appState.settings.perItemHotkeys[cid] ?? .disabled },
+                                        set: { combo in
+                                            if combo.isDisabled {
+                                                appState.settings.perItemHotkeys.removeValue(forKey: cid)
+                                            } else {
+                                                appState.settings.perItemHotkeys[cid] = combo
+                                            }
+                                            appState.saveSettings()
+                                        }
+                                    ),
+                                    onBeginRecording: { appState.hotkeyManager.beginRecordingSuspension() },
+                                    onEndRecording: { appState.hotkeyManager.endRecordingSuspension($0) }
+                                )
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .douhuaGlass(cornerRadius: 14)
+                }
             }
             .padding(22)
         }
@@ -2297,8 +2751,11 @@ private struct ShortcutRecorderRow: View {
     let hasConflict: Bool
     let conflictHint: String
     @Binding var combo: ShortcutKeyCombo
+    var onBeginRecording: (() -> UUID)? = nil
+    var onEndRecording: ((UUID) -> Void)? = nil
     @State private var isRecording: Bool = false
     @State private var localMonitor: Any?
+    @State private var suspensionToken: UUID?
     @State private var lastMouseStoppedAt: Date = .distantPast
 
     var body: some View {
@@ -2350,6 +2807,7 @@ private struct ShortcutRecorderRow: View {
     private func startRecording() {
         stopRecording()
         isRecording = true
+        suspensionToken = onBeginRecording?()
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
             if event.type == .leftMouseDown || event.type == .rightMouseDown {
                 lastMouseStoppedAt = Date()
@@ -2388,6 +2846,10 @@ private struct ShortcutRecorderRow: View {
         if let localMonitor {
             NSEvent.removeMonitor(localMonitor)
             self.localMonitor = nil
+        }
+        if let token = suspensionToken {
+            suspensionToken = nil
+            onEndRecording?(token)
         }
     }
 }
@@ -2450,7 +2912,11 @@ private struct ProcessHygieneTabView: View {
                                     .foregroundStyle(proc.memoryMB >= 200 ? .orange : .primary)
 
                                 Button(l10n.quitAppBtn) {
-                                    appState.confirmAndQuitMenuBarApp(pid: proc.pid, appName: proc.appName)
+                                    appState.confirmAndQuitMenuBarApp(
+                                        pid: proc.pid,
+                                        bundleIdentifier: proc.bundleIdentifier,
+                                        appName: proc.appName
+                                    )
                                 }
                                 .controlSize(.small)
                             }
@@ -3203,7 +3669,7 @@ private struct AboutLicensesTabView: View {
 
     var body: some View {
         let l10n = appState.l10n
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.2"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.3"
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {

@@ -1444,9 +1444,10 @@ struct DouhuaBarCoreTests {
         #expect(mutated.matchedHiddenBundleIDs == Set(["com.tencent.qq", "com.google.geminimacos.launcher", "com.example.adhoc", "org.example.alreadydisabled"]))
         #expect(mutated.unmatchedHiddenBundleIDs == Set(["com.nonexistent.tray"]))
 
-        // Crash-safe restore target for any item managed/concealed by Douhua Bar is always `true`.
+        // Option 2: AlreadyDisabled started as `isAllowed == false` (user disabled in System Settings),
+        // so Douhua Bar must NOT claim ownership in the journal or turn it back on automatically.
         #expect(mutated.updatedJournal["com.tencent.qq"] == true)
-        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == true)
+        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == nil)
 
         // Verify unhidden & protected entries were untouched, and custom keys survived
         #expect((decodedUpdated[0]["isAllowed"] as? Bool) == false)
@@ -1471,10 +1472,10 @@ struct DouhuaBarCoreTests {
         #expect((decodedPartial[0]["isAllowed"] as? Bool) == false) // still hidden
         #expect((decodedPartial[1]["isAllowed"] as? Bool) == true)  // Gemini restored
         #expect((decodedPartial[2]["isAllowed"] as? Bool) == true)  // adhoc-tray restored
-        #expect((decodedPartial[4]["isAllowed"] as? Bool) == true)  // AlreadyDisabled healed to true per crash-safe journal!
+        #expect((decodedPartial[4]["isAllowed"] as? Bool) == false) // AlreadyDisabled stays OFF (respects System Settings)
         #expect(partial.updatedJournal == ["com.tencent.qq": true])
 
-        // 3. Full restore clears journal completely
+        // 3. Full restore clears journal completely without forcing user-disabled entries on
         let restored = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: decodedPartial,
@@ -1486,7 +1487,22 @@ struct DouhuaBarCoreTests {
         )
         let decodedRestored = try #require(restored.updatedValue as? [[String: Any]])
         #expect((decodedRestored[0]["isAllowed"] as? Bool) == true)
+        #expect((decodedRestored[4]["isAllowed"] as? Bool) == false)
         #expect(restored.updatedJournal.isEmpty)
+
+        // 3b. Manual "Reset Visibility" (`forceAllowBundles`) explicitly forces even unjournaled false entries to `true`
+        let forcedReset = try #require(
+            TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
+                rawTrackedApplications: decodedRestored,
+                desiredHiddenBundles: [],
+                protectedBundles: ["com.apple.controlcenter"],
+                runningAppPathsByBundleLower: [:],
+                forceAllowBundles: ["org.example.AlreadyDisabled"],
+                existingJournal: [:]
+            )
+        )
+        let decodedForced = try #require(forcedReset.updatedValue as? [[String: Any]])
+        #expect((decodedForced[4]["isAllowed"] as? Bool) == true)
 
         // 4. MacOS27HidingEngine persistence & legacy JSON backwards compatibility
         var ccSettings = DouhuaBarSettings.defaultSettings(language: .zhHans)
@@ -2201,7 +2217,8 @@ struct DouhuaBarCoreTests {
         #expect((decoded[5]["isAllowed"] as? Bool) == true)
         #expect(result.updatedJournal.isEmpty)
 
-        // 2. Concealing an item that starts as `isAllowed = false` on disk MUST STILL record `true` in journal:
+        // 2. Concealing an item that starts as `isAllowed = false` on disk with an EMPTY journal
+        // MUST NOT claim ownership (respects System Settings), while `isAllowed = true -> false` MUST record `true`:
         let hideResult = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
@@ -2220,11 +2237,13 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        #expect(hideResult.updatedJournal["com.openai.codex"] == true)
+        #expect(hideResult.updatedJournal["com.openai.codex"] == nil)
         #expect(hideResult.updatedJournal["/applications/adhochelper.app/contents/macos/adhochelper"] == true)
 
-        // 3. Always-shown apps stuck at `isAllowed == false` with an EMPTY journal MUST self-heal to `true`:
-        let healAlwaysShown = try #require(
+        // 3. Always-shown apps at `isAllowed == false` with an EMPTY journal stay OFF during routine sync,
+        // while protected Apple host apps (`com.apple.Terminal`) still self-heal to `true`,
+        // and explicit `forceAllowBundles` (manual Reset Visibility) forces all requested apps back to `true`:
+        let routineAlwaysShown = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
                     ["bundle": ["_0": "com.bjango.istatmenus.status"]],
@@ -2244,11 +2263,29 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        let decodedHealed = try #require(healAlwaysShown.updatedValue as? [[String: Any]])
-        #expect((decodedHealed[1]["isAllowed"] as? Bool) == true)
-        #expect((decodedHealed[3]["isAllowed"] as? Bool) == true)
-        #expect((decodedHealed[5]["isAllowed"] as? Bool) == true)
-        #expect(healAlwaysShown.updatedJournal.isEmpty)
+        let decodedRoutine = try #require(routineAlwaysShown.updatedValue as? [[String: Any]])
+        #expect((decodedRoutine[1]["isAllowed"] as? Bool) == false)
+        #expect((decodedRoutine[3]["isAllowed"] as? Bool) == false)
+        #expect((decodedRoutine[5]["isAllowed"] as? Bool) == true)
+
+        let forcedAll = try #require(
+            TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
+                rawTrackedApplications: decodedRoutine,
+                desiredHiddenBundles: [],
+                protectedBundles: ["com.douhuabar.app"],
+                runningAppPathsByBundleLower: [:],
+                runningAppExecutablePathsByBundleLower: [:],
+                alwaysShownBundles: [],
+                forceAllowBundles: ["com.bjango.istatmenus.status", "com.metacubex.ClashX.meta"],
+                preserveJournalKeysForRestored: false,
+                existingJournal: [:]
+            )
+        )
+        let decodedForcedAll = try #require(forcedAll.updatedValue as? [[String: Any]])
+        #expect((decodedForcedAll[1]["isAllowed"] as? Bool) == true)
+        #expect((decodedForcedAll[3]["isAllowed"] as? Bool) == true)
+        #expect(routineAlwaysShown.updatedJournal.isEmpty)
+        #expect(forcedAll.updatedJournal.isEmpty)
     }
 
     @Test func barProfileCustomItemOrderSortingAndLegacyDecode() throws {
@@ -3054,7 +3091,7 @@ struct DouhuaBarCoreTests {
         #expect(decoded.customMainIconText.count == 8)
         #expect(decoded.floatingBarCornerRadius == 8.0)
         #expect(decoded.floatingBarIconSize == 42.0)
-        #expect(decoded.hoverTriggerDelayMs == 100)
+        #expect(decoded.hoverTriggerDelayMs == 60)
         #expect(decoded.toppingSoundVolume == 1.0)
         #expect(decoded.menuBarStyling.opacity == 0.75)
         #expect(decoded.menuBarStyling.cornerRadius == 16.0)
@@ -3063,6 +3100,37 @@ struct DouhuaBarCoreTests {
         #expect(decoded.spacers[0].width == 8.0)
         #expect(decoded.spacers[0].customText.count == 8)
         #expect(decoded.spacers[1].width == 80.0)
+    }
+
+    @Test func hoverTriggerDelayRangeUnifiedAcrossDecodeAndPlistImport() throws {
+        #expect(DouhuaBarSettings.hoverTriggerDelayRange == 60...1000)
+
+        let lowData = Data(#"{"hoverTriggerDelayMs": 5}"#.utf8)
+        let midData = Data(#"{"hoverTriggerDelayMs": 80}"#.utf8)
+        let highData = Data(#"{"hoverTriggerDelayMs": 5000}"#.utf8)
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(DouhuaBarSettings.self, from: lowData).hoverTriggerDelayMs == 60)
+        #expect(try decoder.decode(DouhuaBarSettings.self, from: midData).hoverTriggerDelayMs == 80)
+        #expect(try decoder.decode(DouhuaBarSettings.self, from: highData).hoverTriggerDelayMs == 1000)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("douhuabar-hover-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = PersistenceStore(fileURL: tmpDir.appendingPathComponent("config.json"))
+        let base = DouhuaBarSettings.defaultSettings()
+        for (rawDelay, expectedMs) in [(0.02, 60), (0.08, 80), (3.0, 1000)] {
+            let url = tmpDir.appendingPathComponent("ice-\(expectedMs).plist")
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: ["ShowOnHoverDelay": rawDelay],
+                format: .xml,
+                options: 0
+            )
+            try data.write(to: url)
+            let imported = try store.importFromExternalOrganizerPlist(at: url, into: base)
+            #expect(imported.hoverTriggerDelayMs == expectedMs)
+        }
     }
 
     @Test func nativeOverflowPlannerSupportsNegativeXLeftMonitorItems() {
@@ -3222,6 +3290,32 @@ struct DouhuaBarCoreTests {
         #expect(entry.title == "Build finished")
         #expect(entry.state == "info")
         #expect(entry.focusBundle == "")
+
+        let titleOnly = Data("{\"title\":\"Only Title\"}".utf8)
+        let entry2 = try JSONDecoder().decode(AgentStatusEntry.self, from: titleOnly)
+        #expect(!entry2.id.isEmpty)
+        #expect(entry2.source == "Agent")
+        #expect(entry2.title == "Only Title")
+        #expect(entry2.state == "info")
+
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(AgentStatusEntry.self, from: Data("{}".utf8))
+        }
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(AgentStatusEntry.self, from: Data("{\"title\":\"   \"}".utf8))
+        }
+    }
+
+    @Test("MenuBarLiveActivityClassifier matches macOS 27.3 capsules and rejects system extras")
+    func liveActivityCapsuleClassifier() {
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "AXLiveActivity", identifier: "anything") == true)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "com.apple.AXVisualSupportAgent.pill") == true)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "com.apple.NowPlaying.menu") == true)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "RemoteControl.Session") == true)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "com.apple.controlcenter.NowPlaying") == false)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "com.apple.controlcenter.BentoBox") == false)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "ControlCenter.Clock") == false)
+        #expect(MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: "", identifier: "menu-bar-overflow-indicator") == false)
     }
 
     @Test("MenuBarTitleSanitizer uses word boundaries for telemetry throughput keywords")
@@ -3270,5 +3364,545 @@ struct DouhuaBarCoreTests {
         } else {
             Issue.record("Expected frontmostApp trigger condition")
         }
+    }
+
+    @Test("BundleIdentityMatcher rejects 3-segment vendor root stripping")
+    func bundleIdentityMatcherThreeSegmentGuard() {
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "com.anyvendor.status") == nil)
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "com.anyvendor.agent") == nil)
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "com.anyvendor.menu") == nil)
+        #expect(BundleIdentityMatcher.areRelated("com.anyvendor.status", "com.anyvendor.other") == false)
+        #expect(BundleIdentityMatcher.areRelated("com.anyvendor", "com.anyvendor.status") == false)
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "com.anyvendor.app.status") == "com.anyvendor.app")
+        #expect(BundleIdentityMatcher.areRelated("com.anyvendor.app.status", "com.anyvendor.app") == true)
+    }
+
+    @Test("MenuBarIdentityReconciler splits #inst suffix without regex and sorts deterministically")
+    func multiInstanceSuffixZeroRegex() {
+        let split2 = MenuBarIdentityReconciler.splitMultiInstanceSuffix("com.tencent.qq::QQ#inst2")
+        #expect(split2?.base == "com.tencent.qq::QQ")
+        #expect(split2?.rawOrdinal == 2)
+        #expect(MenuBarIdentityReconciler.instanceOrdinal(fromCanonicalID: "com.tencent.qq::QQ#inst1") == nil)
+        #expect(MenuBarIdentityReconciler.instanceOrdinal(fromCanonicalID: "com.tencent.qq::QQ#inst12") == 12)
+        #expect(MenuBarIdentityReconciler.splitMultiInstanceSuffix("com.tencent.qq::QQ#inst") == nil)
+        #expect(MenuBarIdentityReconciler.splitMultiInstanceSuffix("com.tencent.qq::QQ#slot1") == nil)
+        #expect(MenuBarIdentityReconciler.baseCanonicalID(strippingInstanceSuffixFrom: "com.tencent.qq::QQ#inst3") == "com.tencent.qq::QQ")
+
+        let base = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.tencent.qq", itemTitle: "QQ"),
+            displayName: "QQ", ownerName: "QQ", bundleIdentifier: "com.tencent.qq",
+            pid: 10, windowID: 1, bounds: CodableRect(x: 900, y: 0, width: 24, height: 24), section: .hidden
+        )
+        let inst2 = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.tencent.qq", itemTitle: "QQ#inst2"),
+            displayName: "QQ", ownerName: "QQ", bundleIdentifier: "com.tencent.qq",
+            pid: 20, windowID: 2, bounds: CodableRect(x: 860, y: 0, width: 24, height: 24), section: .hidden
+        )
+        let inst3 = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.tencent.qq", itemTitle: "QQ#inst3"),
+            displayName: "QQ", ownerName: "QQ", bundleIdentifier: "com.tencent.qq",
+            pid: 30, windowID: 3, bounds: CodableRect(x: 820, y: 0, width: 24, height: 24), section: .hidden
+        )
+        let profile = BarProfile(name: "P", itemOrder: [base.key.canonicalID])
+        let sorted = profile.sortItems([inst3, base, inst2])
+        #expect(sorted.map(\.key.canonicalID) == [base.key.canonicalID, inst2.key.canonicalID, inst3.key.canonicalID])
+    }
+
+    @Test("LayoutClassifier fuzzyScore matches telemetry substring and static Chinese pinyin separately")
+    func fuzzyScoreTelemetryAndPinyinSeparation() {
+        let item = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.example.net", itemTitle: "网络监控"),
+            displayName: "123 KB/s",
+            ownerName: "网络助手",
+            bundleIdentifier: "com.example.net",
+            pid: 99,
+            windowID: 5,
+            bounds: CodableRect(x: 800, y: 0, width: 48, height: 24),
+            section: .alwaysShown,
+            axTitle: "123 KB/s",
+            axDescription: "下行 456 KB/s"
+        )
+        #expect(LayoutClassifier.fuzzyScore(query: "wlzs", item: item) >= 340)
+        #expect(LayoutClassifier.fuzzyScore(query: "456", item: item) == 480)
+        #expect(LayoutClassifier.fuzzyScore(query: "wljk", item: item) >= 340)
+    }
+
+    @Test("AgentStatusEntry parses ISO8601 dates with and without fractional seconds via static format styles")
+    func agentStatusEntryISO8601Parsing() throws {
+        let withFrac = #"{"id":"a1","source":"Codex","title":"Done","updatedAt":"2026-12-26T10:15:30.250Z"}"#
+        let e1 = try JSONDecoder().decode(AgentStatusEntry.self, from: Data(withFrac.utf8))
+        #expect(e1.id == "a1")
+        #expect(abs(e1.updatedAt.timeIntervalSince1970 - 1798280130.25) < 0.01)
+
+        let noFrac = #"{"id":"a2","source":"Claude","title":"Ready","updatedAt":"2026-12-26T10:15:30Z"}"#
+        let e2 = try JSONDecoder().decode(AgentStatusEntry.self, from: Data(noFrac.utf8))
+        #expect(e2.id == "a2")
+        #expect(abs(e2.updatedAt.timeIntervalSince1970 - 1798280130.0) < 0.01)
+    }
+
+    @Test("MenuBarLiveActivityClassifier uses screen-relative top band on vertically stacked displays")
+    func liveActivityClassifierStackedDisplays() {
+        let screens = [
+            CGRect(x: 0, y: 0, width: 1440, height: 900),
+            CGRect(x: 0, y: 900, width: 1920, height: 1080),
+            CGRect(x: 0, y: -1080, width: 1920, height: 1080)
+        ]
+
+        // Status items & native `<<` overflow button on lower display (y = 908) and upper display (y = -1072) pass
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXMenuBarItem",
+                subrole: "AXMenuExtra",
+                identifier: "ControlCenter.Clock",
+                frame: CGRect(x: 1700, y: 908, width: 120, height: 22),
+                screenQuartzFrames: screens
+            ) == false
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXButton",
+                subrole: "",
+                identifier: "MenuBarOverflowButton",
+                frame: CGRect(x: 1400, y: -1072, width: 22, height: 24),
+                screenQuartzFrames: screens
+            ) == false
+        )
+
+        // Expanded popovers below the menu bar band on upper (y = -1020) and lower (y = 950) displays are detected and skipped
+        #expect(
+            MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
+                role: "AXGroup",
+                subrole: "",
+                identifier: "",
+                frame: CGRect(x: 1200, y: -1020, width: 280, height: 160),
+                screenQuartzFrames: screens
+            ) == true
+        )
+        #expect(
+            MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
+                role: "AXGroup",
+                subrole: "",
+                identifier: "",
+                frame: CGRect(x: 1200, y: 950, width: 280, height: 180),
+                screenQuartzFrames: screens
+            ) == true
+        )
+    }
+
+    @Test("PersistenceStore.saveAsync coalesces rapid writes and flushPendingSavesSync persists latest snapshot")
+    func persistenceStoreAsyncCoalesceAndFlush() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DouhuaBarAsyncPersist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let configURL = tempDir.appendingPathComponent("config.v1.json")
+        let store = PersistenceStore(fileURL: configURL)
+
+        var first = DouhuaBarSettings.defaultSettings(language: .en)
+        first.itemClickCounts = ["com.example.app::App": 1]
+        var second = first
+        second.itemClickCounts = ["com.example.app::App": 5]
+        var final = second
+        final.itemClickCounts = ["com.example.app::App": 42]
+
+        store.saveAsync(first)
+        store.saveAsync(second)
+        try store.flushPendingSavesSync(final)
+
+        let loaded = store.load()
+        #expect(loaded.itemClickCounts["com.example.app::App"] == 42)
+    }
+
+    @Test("MenuBarTitleSanitizer precompiled regexes classify volatile telemetry accurately")
+    func titleSanitizerPrecompiledRegexes() {
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("2") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("99+") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("12.4 KB/s") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("up: 20") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Backup 3") == false)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("0KB/s\n11KB/s") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("12月5日 12:39") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("42℃ · 1800 RPM") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("ClashX Meta") == false)
+    }
+
+    @Test("ShortcutKeyCombo maps F1-F20, arrows, navigation, punctuation, and detects per-item hotkey conflicts")
+    func fullKeyNamesAndPerItemHotkeyConflicts() {
+        #expect(ShortcutKeyCombo.keyName(for: 122) == "F1")
+        #expect(ShortcutKeyCombo.keyName(for: 90) == "F20")
+        #expect(ShortcutKeyCombo.keyName(for: 123) == "←")
+        #expect(ShortcutKeyCombo.keyName(for: 124) == "→")
+        #expect(ShortcutKeyCombo.keyName(for: 125) == "↓")
+        #expect(ShortcutKeyCombo.keyName(for: 126) == "↑")
+        #expect(ShortcutKeyCombo.keyName(for: 51) == "⌫")
+        #expect(ShortcutKeyCombo.keyName(for: 117) == "⌦")
+        #expect(ShortcutKeyCombo.keyName(for: 116) == "PageUp")
+        #expect(ShortcutKeyCombo.keyName(for: 50) == "`")
+        #expect(ShortcutKeyCombo.keyName(for: 27) == "-")
+        #expect(ShortcutKeyCombo.keyName(for: 82) == "Num 0")
+        #expect(!ShortcutKeyCombo.keyName(for: 122).hasPrefix("Key("))
+
+        var settings = DouhuaBarSettings.defaultSettings(language: .en)
+        settings.perItemHotkeys["com.example.vpn::VPN"] = settings.commandBarHotkey
+        settings.perItemHotkeys["com.example.mail::Mail"] = ShortcutKeyCombo(keyCode: 122, carbonModifiers: 256)
+        let conflicts = HotkeyConflictDetector.conflictingIdentifiers(in: settings)
+        #expect(conflicts.contains("commandBar"))
+        #expect(conflicts.contains("item:com.example.vpn::VPN"))
+        #expect(!conflicts.contains("item:com.example.mail::Mail"))
+    }
+
+    @Test("AppCompatibilityRegistry.isSystemMenuBarBundle distinguishes system extras from Apple desktop hosts")
+    func systemMenuBarBundleClassification() {
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.focus") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.BluetoothUIServer") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.NowPlaying") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("COM.APPLE.CONTROLCENTER") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.Passwords.MenuBarExtra") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.weather.menu") == true)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.Terminal") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.dt.Xcode") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.Safari") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.FinalCut") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.logic10") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.QuickTimePlayerX") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.apple.TestFlight") == false)
+        #expect(AppCompatibilityRegistry.isSystemMenuBarBundle("com.tencent.qq") == false)
+    }
+
+    @Test("DiagnosticPrivacyRedactor.sanitizedTraceEvent hashes canonicalIDs and changedItems titles by default")
+    func diagnosticTraceEventRedaction() {
+        let event = DiagnosticTraceEvent(
+            seq: 7,
+            timestampISO8601: "2026-12-26T12:00:00.000Z",
+            uptimeMs: 1200,
+            category: .hiding,
+            level: .info,
+            message: "Auto-reveal at /Users/alice/test",
+            metadata: [
+                "canonicalID": "com.tencent.xinWeChat::Alice",
+                "changedItems": "com.tencent.xinWeChat::Alice (title=3 unread), com.lark::Meeting",
+                "engine": "assessmentMode"
+            ]
+        )
+
+        let redacted = DiagnosticPrivacyRedactor.sanitizedTraceEvent(
+            event,
+            includeRawMenuTitles: false,
+            homePath: "/Users/alice",
+            userName: "alice"
+        )
+        #expect(!redacted.message.contains("/Users/alice"))
+        #expect(redacted.message.contains("~"))
+        #expect(redacted.metadata["canonicalID"]?.hasPrefix("com.tencent.xinWeChat::hash:") == true)
+        #expect(!(redacted.metadata["changedItems"]?.contains("Alice") ?? true))
+        #expect(!(redacted.metadata["changedItems"]?.contains("3 unread") ?? true))
+        #expect(!(redacted.metadata["changedItems"]?.contains("Meeting") ?? true))
+        #expect(redacted.metadata["changedItems"]?.contains("com.tencent.xinWeChat::hash:") == true)
+        #expect(redacted.metadata["changedItems"]?.contains("com.lark::hash:") == true)
+        #expect(redacted.metadata["engine"] == "assessmentMode")
+
+        let rawAllowed = DiagnosticPrivacyRedactor.sanitizedTraceEvent(
+            event,
+            includeRawMenuTitles: true,
+            homePath: "/Users/alice",
+            userName: "alice"
+        )
+        #expect(!rawAllowed.message.contains("/Users/alice"))
+        #expect(rawAllowed.metadata["canonicalID"] == "com.tencent.xinWeChat::Alice")
+        #expect(rawAllowed.metadata["changedItems"]?.contains("3 unread") == true)
+    }
+
+    @Test("TriggerEvaluator supports Wi-Fi SSID, battery threshold, overnight schedules, and restorationPolicy deactivation")
+    func triggerEvaluatorExtendedConditionsAndRollback() {
+        let focusID = UUID()
+        let wifiTrigger = AutomationTrigger(
+            name: "Office Wi-Fi",
+            condition: .wifiSSID(ssid: "CorpNet"),
+            action: .switchProfile(profileId: focusID),
+            restorationPolicy: .restorePrevious
+        )
+        let lowBatteryTrigger = AutomationTrigger(
+            name: "Low Battery",
+            condition: .batteryBelow(percent: 25),
+            action: .collapseHiddenSection,
+            restorationPolicy: .keepApplied
+        )
+        let nightSchedule = AutomationTrigger(
+            name: "Night",
+            condition: .timeSchedule(startMinutes: 22 * 60, endMinutes: 7 * 60),
+            action: .collapseHiddenSection,
+            restorationPolicy: .restorePrevious
+        )
+        let daySchedule = AutomationTrigger(
+            name: "Work Hours",
+            condition: .timeSchedule(startMinutes: 9 * 60, endMinutes: 18 * 60),
+            action: .revealHiddenSection,
+            restorationPolicy: .restorePrevious
+        )
+
+        let baseline = SystemContextSnapshot(isOnBattery: false, batteryPercent: 80, currentWiFiSSID: "Home", currentMinuteOfDay: 12 * 60)
+        let officeNight = SystemContextSnapshot(isOnBattery: true, batteryPercent: 20, currentWiFiSSID: "corpnet", currentMinuteOfDay: 23 * 60)
+
+        let activated = TriggerEvaluator.newlyActivatedTriggers(
+            triggers: [wifiTrigger, lowBatteryTrigger, nightSchedule, daySchedule],
+            previous: baseline,
+            current: officeNight
+        )
+        #expect(Set(activated.map(\.name)) == Set(["Office Wi-Fi", "Low Battery", "Night"]))
+        #expect(TriggerEvaluator.matches(condition: .timeSchedule(startMinutes: 22 * 60, endMinutes: 7 * 60), context: SystemContextSnapshot(currentMinuteOfDay: 6 * 60 + 59)) == true)
+        #expect(TriggerEvaluator.matches(condition: .timeSchedule(startMinutes: 22 * 60, endMinutes: 7 * 60), context: SystemContextSnapshot(currentMinuteOfDay: 7 * 60)) == false)
+        #expect(TriggerEvaluator.matches(condition: .batteryBelow(percent: 25), context: SystemContextSnapshot(isOnBattery: false, batteryPercent: 15)) == false)
+
+        // Exiting office + night + low battery only returns triggers with `.restorePrevious`
+        let morningHome = SystemContextSnapshot(isOnBattery: false, batteryPercent: 90, currentWiFiSSID: "Home", currentMinuteOfDay: 8 * 60)
+        let deactivated = TriggerEvaluator.newlyDeactivatedTriggers(
+            triggers: [wifiTrigger, lowBatteryTrigger, nightSchedule, daySchedule],
+            previous: officeNight,
+            current: morningHome
+        )
+        #expect(Set(deactivated.map(\.name)) == Set(["Office Wi-Fi", "Night"]))
+    }
+
+    @Test("ProcessResponsivenessLedger, CrowdingLaneLedger, and GlyphPixelDiffDetector behave accurately")
+    func newRuntimeGuardsAndPixelDiff() {
+        var ledger = ProcessResponsivenessLedger(maxFailuresBeforeBackoff: 3, backoffScheduleSeconds: [10, 30, 60])
+        let t0 = Date(timeIntervalSinceReferenceDate: 500_000)
+        ledger.recordFailure(pid: 42, now: t0)
+        ledger.recordFailure(pid: 42, now: t0)
+        #expect(ledger.isInBackoff(pid: 42, now: t0) == false)
+
+        ledger.recordFailure(pid: 42, now: t0)
+        #expect(ledger.isInBackoff(pid: 42, now: t0.addingTimeInterval(5)) == true)
+        #expect(ledger.isInBackoff(pid: 42, now: t0.addingTimeInterval(11)) == false)
+
+        ledger.recordFailure(pid: 42, now: t0.addingTimeInterval(12))
+        #expect(ledger.isInBackoff(pid: 42, now: t0.addingTimeInterval(35)) == true)
+
+        ledger.recordSuccess(pid: 42)
+        #expect(ledger.failureCount(for: 42) == 0)
+        ledger.recordFailure(pid: 99, now: t0)
+        ledger.prune(keepingLivePIDs: [42])
+        #expect(ledger.failureCount(for: 99) == 0)
+
+        var widthLedger = CrowdingLaneLedger()
+        widthLedger.recordWidth(34.2, canonicalID: "a::A", displayKey: "1512-notch")
+        widthLedger.recordWidth(48.0, canonicalID: "b::B", displayKey: "1512-notch")
+        widthLedger.recordWidth(999.0, canonicalID: "bad::Bad", displayKey: "1512-notch")
+        #expect(widthLedger.width(for: "bad::Bad", displayKey: "1512-notch") == nil)
+        let total = widthLedger.estimatedTotalWidth(
+            for: ["a::A", "b::B", "unknown::U"],
+            displayKey: "1512-notch",
+            spacing: 6.0,
+            defaultItemWidth: 30.0
+        )
+        #expect(abs(total - (34.0 + 48.0 + 30.0 + 12.0)) < 0.01)
+
+        let base = [UInt8](repeating: 100, count: GlyphPixelDiffDetector.expectedByteCount)
+        #expect(GlyphPixelDiffDetector.differencePercent(previousRGBA16x16: base, currentRGBA16x16: base) == 0.0)
+        var withBadge = base
+        // Flip 16 out of 256 pixels (6.25%) to bright red
+        for p in 0..<16 {
+            withBadge[p * 4] = 255
+            withBadge[p * 4 + 1] = 20
+            withBadge[p * 4 + 2] = 20
+            withBadge[p * 4 + 3] = 255
+        }
+        let diff = GlyphPixelDiffDetector.differencePercent(previousRGBA16x16: base, currentRGBA16x16: withBadge)
+        #expect(abs(diff - 6.25) < 0.001)
+    }
+
+    @Test("New Phase 2/3 settings decode backwards-compatibly, clamp extremes, enforce invariants, and redact privacy fields")
+    func phase2And3SettingsDecodeAndRedaction() throws {
+        // Legacy JSON missing all new fields
+        let legacyJSON = Data(#"{"hidingEngine":"controlCenterNative","useNativeMacOS27Hiding":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(DouhuaBarSettings.self, from: legacyJSON)
+        #expect(decoded.hidingEngine == .controlCenterNative)
+        #expect(decoded.useNativeMacOS27Hiding == true)
+        #expect(decoded.emptyMenuBarClickMode == .disabled)
+        #expect(decoded.showHiddenItemsOnBigScreen == false)
+        #expect(decoded.bigScreenMinWidth == 1920.0)
+        #expect(decoded.autoFallbackToFloatingBarOnOverflow == true)
+        #expect(decoded.perItemHotkeys.isEmpty)
+        #expect(decoded.menuBarStyling.roundTopScreenCorners == false)
+        #expect(decoded.showForUpdates.enableVisualBadgeDiff == true)
+
+        // Clamping extreme numeric values
+        let extremeJSON = Data("""
+        {
+          "bigScreenMinWidth": 99999,
+          "menuBarStyling": { "screenCornerRadius": 99 },
+          "showForUpdates": { "visualDifferenceThresholdPercent": 0.01 },
+          "triggers": [
+            {
+              "name": "Home",
+              "condition": { "wifiSSID": { "ssid": "SecretOfficeWiFi" } },
+              "action": { "revealHiddenSection": {} }
+            },
+            {
+              "name": "Low",
+              "condition": { "batteryBelow": { "percent": 1 } },
+              "action": { "collapseHiddenSection": {} }
+            }
+          ],
+          "profiles": [
+            {
+              "name": "Main",
+              "groups": [
+                { "name": "Dev", "canonicalIDs": ["com.example.dev::Tool"] }
+              ]
+            }
+          ]
+        }
+        """.utf8)
+        var extreme = try JSONDecoder().decode(DouhuaBarSettings.self, from: extremeJSON)
+        #expect(extreme.bigScreenMinWidth == 5120.0)
+        #expect(extreme.menuBarStyling.screenCornerRadius == 28.0)
+        #expect(extreme.showForUpdates.visualDifferenceThresholdPercent == 0.5)
+        #expect(extreme.triggers[0].restorationPolicy == .keepApplied)
+        #expect(extreme.profiles[0].groups[0].pinAsMenuBarFolder == false)
+        if case .batteryBelow(let pct) = extreme.triggers[1].condition {
+            #expect(pct == 5)
+        } else {
+            Issue.record("Expected batteryBelow condition")
+        }
+
+        // Redaction hides perItemHotkeys canonical ID titles and Wi-Fi SSID names
+        extreme.perItemHotkeys["com.example.secret::PrivateToken"] = ShortcutKeyCombo(keyCode: 122, carbonModifiers: 256)
+        let redacted = DiagnosticPrivacyRedactor.sanitizedSettings(extreme, includeRawMenuTitles: false)
+        #expect(redacted.perItemHotkeys["com.example.secret::PrivateToken"] == nil)
+        #expect(redacted.perItemHotkeys.keys.first?.hasPrefix("com.example.secret::hash:") == true)
+        if case .wifiSSID(let ssid) = redacted.triggers[0].condition {
+            #expect(!ssid.contains("SecretOfficeWiFi"))
+            #expect(ssid.hasPrefix("<redacted len="))
+        } else {
+            Issue.record("Expected wifiSSID condition")
+        }
+    }
+
+    @Test("Right-floating Live Activity capsules do not cause false cascading overflow when space exists left of pills")
+    func rightFloatingLiveActivityBarrierPreventsCascadingOverflow() {
+        let pillsWithOverlap: [CGRect] = [
+            CGRect(x: 1190, y: 0, width: 72, height: 24),
+            CGRect(x: 1194, y: 2, width: 64, height: 20), // overlapping child rect must merge
+            CGRect(x: 1270, y: 0, width: 82, height: 24)
+        ]
+
+        // 1800x1169 notched display: notchRightX = 1010, MainToggle at x = 1360.
+        // Effective barrier = 1010 + (72 + 6) + (82 + 6) = 1176 (not 1352).
+        let barrier = NativeOverflowPlanner.computeEffectiveLeftBarrierX(
+            screenMinX: 0,
+            screenMaxX: 1800,
+            notchRightX: 1010,
+            frontmostAppMenuRightX: 420,
+            liveActivityFramesOnScreen: pillsWithOverlap,
+            referenceRightX: 1360
+        )
+        #expect(barrier == 1176.0)
+
+        let mainToggle = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.douhuabar.app", itemTitle: "DouhuaBar.MainToggle"),
+            displayName: "Douhua Bar",
+            ownerName: "Douhua Bar",
+            bundleIdentifier: "com.douhuabar.app",
+            pid: 99,
+            windowID: 0,
+            bounds: CodableRect(x: 1360, y: 0, width: 32, height: 24),
+            section: .alwaysShown,
+            isSystemItem: true
+        )
+        let defender = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.microsoft.wdav.tray", itemTitle: "Defender"),
+            displayName: "Defender",
+            ownerName: "Defender",
+            bundleIdentifier: "com.microsoft.wdav.tray",
+            pid: 201,
+            windowID: 21,
+            bounds: CodableRect(x: 1400, y: 0, width: 32, height: 24),
+            section: .alwaysShown
+        )
+        let clashX = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.metacubex.ClashX.meta", itemTitle: "ClashX"),
+            displayName: "ClashX",
+            ownerName: "ClashX",
+            bundleIdentifier: "com.metacubex.ClashX.meta",
+            pid: 202,
+            windowID: 22,
+            bounds: CodableRect(x: 1440, y: 0, width: 52, height: 24),
+            section: .alwaysShown
+        )
+
+        // With 184pt free (1360 - 1176), no items should be overflow-hidden.
+        let freshOverflow = NativeOverflowPlanner.computeAutomaticOverflowBundles(
+            visibleItems: [mainToggle, defender, clashX],
+            allItems: [mainToggle, defender, clashX],
+            sawSystemOverflowIndicator: false,
+            leftBarrierX: barrier,
+            screenMaxX: 1800,
+            existingOverflowBundles: [],
+            protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(["com.douhuabar.app"])
+        )
+        #expect(freshOverflow.isEmpty)
+
+        // Even after pills slide right to hug x = 1460, the barrier stays invariant at 1176.0.
+        let shiftedPills: [CGRect] = [
+            CGRect(x: 1290, y: 0, width: 72, height: 24),
+            CGRect(x: 1370, y: 0, width: 82, height: 24)
+        ]
+        let shiftedBarrier = NativeOverflowPlanner.computeEffectiveLeftBarrierX(
+            screenMinX: 0,
+            screenMaxX: 1800,
+            notchRightX: 1010,
+            frontmostAppMenuRightX: 420,
+            liveActivityFramesOnScreen: shiftedPills,
+            referenceRightX: 1460
+        )
+        #expect(shiftedBarrier == 1176.0)
+
+        // Previously false-overflowed items restore cleanly when 184pt is free.
+        let restored = NativeOverflowPlanner.computeAutomaticOverflowBundles(
+            visibleItems: [mainToggle],
+            allItems: [mainToggle, defender, clashX],
+            sawSystemOverflowIndicator: false,
+            leftBarrierX: barrier,
+            screenMaxX: 1800,
+            existingOverflowBundles: ["com.microsoft.wdav.tray", "com.metacubex.ClashX.meta"],
+            protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(["com.douhuabar.app"])
+        )
+        #expect(restored.isEmpty)
+
+        // Genuinely crowded bar (pills pushed right against the notch, leftmost item at x=1180 -> 4pt left)
+        // must still trigger overflow concealing.
+        let crowdedPills: [CGRect] = [
+            CGRect(x: 1012, y: 0, width: 72, height: 24),
+            CGRect(x: 1090, y: 0, width: 82, height: 24)
+        ]
+        let crowdedBarrier = NativeOverflowPlanner.computeEffectiveLeftBarrierX(
+            screenMinX: 0,
+            screenMaxX: 1800,
+            notchRightX: 1010,
+            frontmostAppMenuRightX: 420,
+            liveActivityFramesOnScreen: crowdedPills,
+            referenceRightX: 1180
+        )
+        #expect(crowdedBarrier == 1176.0)
+        let crowdedItem = MenuBarItemSnapshot(
+            key: MenuBarItemKey(bundleIdentifier: "com.microsoft.wdav.tray", itemTitle: "Defender"),
+            displayName: "Defender",
+            ownerName: "Defender",
+            bundleIdentifier: "com.microsoft.wdav.tray",
+            pid: 201,
+            windowID: 21,
+            bounds: CodableRect(x: 1180, y: 0, width: 32, height: 24),
+            section: .alwaysShown
+        )
+        let crowdedOverflow = NativeOverflowPlanner.computeAutomaticOverflowBundles(
+            visibleItems: [crowdedItem, clashX],
+            allItems: [crowdedItem, clashX],
+            sawSystemOverflowIndicator: false,
+            leftBarrierX: crowdedBarrier,
+            screenMaxX: 1800,
+            existingOverflowBundles: [],
+            protectedBundleIDs: NativeHidingPlanner.protectedBundleIDs.union(["com.douhuabar.app"])
+        )
+        #expect(crowdedOverflow.contains("com.microsoft.wdav.tray"))
     }
 }

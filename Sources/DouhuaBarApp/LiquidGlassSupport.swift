@@ -5,6 +5,82 @@ import DouhuaBarCore
 @MainActor
 enum LiquidGlassContainerFactory {
 
+    private static func resolvedGlassAppearance(theme: FloatingBarTheme, fallback: NSAppearance?) -> NSAppearance? {
+        switch theme {
+        case .frostedDark:
+            return NSAppearance(named: .darkAqua)
+        case .frostedLight:
+            return NSAppearance(named: .aqua)
+        case .liquidGlassRegular, .liquidGlassClear, .tintedAccent:
+            return fallback
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private static func applyGlassStyle(
+        to glass: NSGlassEffectView,
+        theme: FloatingBarTheme,
+        tintHex: String,
+        cornerRadius: CGFloat,
+        appearance: NSAppearance?
+    ) {
+        glass.appearance = appearance
+        glass.cornerRadius = cornerRadius
+        switch theme {
+        case .liquidGlassRegular:
+            glass.style = .regular
+            glass.tintColor = nil
+        case .liquidGlassClear:
+            glass.style = .clear
+            glass.tintColor = nil
+        case .frostedDark:
+            glass.style = .regular
+            glass.tintColor = NSColor(calibratedWhite: 0.08, alpha: 0.42)
+        case .frostedLight:
+            glass.style = .regular
+            glass.tintColor = NSColor(calibratedWhite: 0.98, alpha: 0.42)
+        case .tintedAccent:
+            glass.style = .regular
+            glass.tintColor = NSColor.fromHex(tintHex)?.withAlphaComponent(0.32)
+                ?? NSColor.controlAccentColor.withAlphaComponent(0.32)
+        }
+    }
+
+    static func updateBackgroundViewIfPossible(
+        _ view: NSView,
+        theme: FloatingBarTheme,
+        tintHex: String,
+        cornerRadius: CGFloat,
+        appearance: NSAppearance? = nil
+    ) -> Bool {
+        let resolvedAppearance = resolvedGlassAppearance(theme: theme, fallback: appearance)
+        if #available(macOS 26.0, *), let glass = view as? NSGlassEffectView {
+            applyGlassStyle(
+                to: glass,
+                theme: theme,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius,
+                appearance: resolvedAppearance
+            )
+            return true
+        } else if let effect = view as? NSVisualEffectView {
+            effect.layer?.cornerRadius = cornerRadius
+            if let resolvedAppearance {
+                effect.appearance = resolvedAppearance
+            }
+            switch theme {
+            case .frostedDark:
+                effect.material = .hudWindow
+            case .frostedLight:
+                effect.material = .popover
+            default:
+                effect.material = .popover
+            }
+            return true
+        }
+        return false
+    }
+
     static func makeBackgroundView(
         theme: FloatingBarTheme,
         tintHex: String,
@@ -12,40 +88,18 @@ enum LiquidGlassContainerFactory {
         appearance: NSAppearance? = nil,
         contentView: NSView
     ) -> NSView {
-        let resolvedAppearance: NSAppearance? = {
-            switch theme {
-            case .frostedDark:
-                return NSAppearance(named: .darkAqua)
-            case .frostedLight:
-                return NSAppearance(named: .aqua)
-            case .liquidGlassRegular, .liquidGlassClear, .tintedAccent:
-                return appearance
-            }
-        }()
+        let resolvedAppearance = resolvedGlassAppearance(theme: theme, fallback: appearance)
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
             glass.wantsLayer = true
-            glass.appearance = resolvedAppearance
-            glass.cornerRadius = cornerRadius
-            switch theme {
-            case .liquidGlassRegular:
-                glass.style = .regular
-                glass.tintColor = nil
-            case .liquidGlassClear:
-                glass.style = .clear
-                glass.tintColor = nil
-            case .frostedDark:
-                glass.style = .regular
-                glass.tintColor = NSColor(calibratedWhite: 0.08, alpha: 0.42)
-            case .frostedLight:
-                glass.style = .regular
-                glass.tintColor = NSColor(calibratedWhite: 0.98, alpha: 0.42)
-            case .tintedAccent:
-                glass.style = .regular
-                glass.tintColor = NSColor.fromHex(tintHex)?.withAlphaComponent(0.32)
-                    ?? NSColor.controlAccentColor.withAlphaComponent(0.32)
-            }
+            applyGlassStyle(
+                to: glass,
+                theme: theme,
+                tintHex: tintHex,
+                cornerRadius: cornerRadius,
+                appearance: resolvedAppearance
+            )
             glass.contentView = contentView
             return glass
         } else {

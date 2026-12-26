@@ -56,9 +56,33 @@ private struct DiskHydrationItem: @unchecked Sendable {
     let pixelHash: UInt64
 }
 
+private struct SendableCFArray: @unchecked Sendable {
+    let array: CFArray
+}
+
+private struct BatchedAXLeafAttributes {
+    let role: String
+    let subrole: String
+    let identifier: String
+    let origin: CGPoint?
+    let size: CGSize?
+    let title: String
+    let description: String
+    let value: String
+}
+
 private final class MenuBarAXScanner: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.douhuabar.ax.scanner", qos: .userInitiated)
     private var axAppElementCache: [Int32: AXUIElement] = [:]
+    private var responsivenessLedger = ProcessResponsivenessLedger()
+
+    func runOffMain<T: Sendable>(_ work: @Sendable @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
 
     func invalidate(pid: Int32? = nil) {
         queue.async { [weak self] in
@@ -88,7 +112,8 @@ private final class MenuBarAXScanner: @unchecked Sendable {
         myBundleID: String?,
         alwaysScannedBundleCheck: Set<Int32>,
         knownOrSavedPIDs: Set<Int32>,
-        emptySkipPIDs: Set<Int32>
+        emptySkipPIDs: Set<Int32>,
+        screenQuartzFrames: [CGRect]
     ) async -> (serverIDs: Set<UInt32>, rawWindows: [RawWindowSnapshot], extrasByPID: [Int32: AXExtrasScanResult]) {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
@@ -104,7 +129,8 @@ private final class MenuBarAXScanner: @unchecked Sendable {
                     myBundleID: myBundleID,
                     alwaysScannedBundleCheck: alwaysScannedBundleCheck,
                     knownOrSavedPIDs: knownOrSavedPIDs,
-                    emptySkipPIDs: emptySkipPIDs
+                    emptySkipPIDs: emptySkipPIDs,
+                    screenQuartzFrames: screenQuartzFrames
                 )
                 continuation.resume(returning: result)
             }
@@ -119,7 +145,8 @@ private final class MenuBarAXScanner: @unchecked Sendable {
         myBundleID: String?,
         alwaysScannedBundleCheck: Set<Int32>,
         knownOrSavedPIDs: Set<Int32>,
-        emptySkipPIDs: Set<Int32>
+        emptySkipPIDs: Set<Int32>,
+        screenQuartzFrames: [CGRect]
     ) -> (serverIDs: Set<UInt32>, rawWindows: [RawWindowSnapshot], extrasByPID: [Int32: AXExtrasScanResult]) {
         let merged = MenuBarCatalogService.mergedMenuBarRawWindows()
         var snapshots: [RawWindowSnapshot] = []
@@ -154,6 +181,11 @@ private final class MenuBarAXScanner: @unchecked Sendable {
 
         var extrasByPID: [Int32: AXExtrasScanResult] = [:]
         if AXIsProcessTrusted() {
+            let now = Date()
+            var livePIDs = Set(targets.map(\.pid))
+            for s in snapshots { livePIDs.insert(s.pid) }
+            responsivenessLedger.prune(keepingLivePIDs: livePIDs)
+
             var windowPIDs = Set<Int32>()
             for s in snapshots { windowPIDs.insert(s.pid) }
             for target in targets {
@@ -165,17 +197,53 @@ private final class MenuBarAXScanner: @unchecked Sendable {
                     && emptySkipPIDs.contains(target.pid) {
                     continue
                 }
-                extrasByPID[target.pid] = readExtrasSync(for: target.pid, isMenuBarAgent: target.isMenuBarAgent)
+                if WindowServerBridge.isProcessUnresponsive(pid: target.pid)
+                    || responsivenessLedger.isInBackoff(pid: target.pid, now: now) {
+                    continue
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                let res = readExtrasSync(
+                    for: target.pid,
+                    isMenuBarAgent: target.isMenuBarAgent,
+                    screenQuartzFrames: screenQuartzFrames
+                )
+                let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+                if res.children.isEmpty && res.overflowFrames.isEmpty && elapsedMs >= 135.0 {
+                    responsivenessLedger.recordFailure(pid: target.pid, now: now)
+                } else {
+                    responsivenessLedger.recordSuccess(pid: target.pid)
+                }
+                extrasByPID[target.pid] = res
             }
             for snap in snapshots where extrasByPID[snap.pid] == nil {
                 if let onlyPIDs, !onlyPIDs.contains(snap.pid) { continue }
-                extrasByPID[snap.pid] = readExtrasSync(for: snap.pid, isMenuBarAgent: snap.bundleIdentifier == "com.apple.MenuBarAgent")
+                if WindowServerBridge.isProcessUnresponsive(pid: snap.pid)
+                    || responsivenessLedger.isInBackoff(pid: snap.pid, now: now) {
+                    continue
+                }
+                let start = ProcessInfo.processInfo.systemUptime
+                let res = readExtrasSync(
+                    for: snap.pid,
+                    isMenuBarAgent: snap.bundleIdentifier == "com.apple.MenuBarAgent",
+                    screenQuartzFrames: screenQuartzFrames
+                )
+                let elapsedMs = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+                if res.children.isEmpty && res.overflowFrames.isEmpty && elapsedMs >= 135.0 {
+                    responsivenessLedger.recordFailure(pid: snap.pid, now: now)
+                } else {
+                    responsivenessLedger.recordSuccess(pid: snap.pid)
+                }
+                extrasByPID[snap.pid] = res
             }
         }
         return (merged.serverIDs, snapshots, extrasByPID)
     }
 
-    private func readExtrasSync(for pid: Int32, isMenuBarAgent: Bool = false) -> AXExtrasScanResult {
+    private func readExtrasSync(
+        for pid: Int32,
+        isMenuBarAgent: Bool = false,
+        screenQuartzFrames: [CGRect] = []
+    ) -> AXExtrasScanResult {
         let appAX: AXUIElement
         if let cached = axAppElementCache[pid] {
             appAX = cached
@@ -185,7 +253,11 @@ private final class MenuBarAXScanner: @unchecked Sendable {
             axAppElementCache[pid] = created
             appAX = created
         }
-        return MenuBarCatalogService.readAXExtrasMenuBarStatic(appAX: appAX, isMenuBarAgent: isMenuBarAgent)
+        return MenuBarCatalogService.readAXExtrasMenuBarStatic(
+            appAX: appAX,
+            isMenuBarAgent: isMenuBarAgent,
+            screenQuartzFrames: screenQuartzFrames
+        )
     }
 
     func readExtrasBatch(for pids: [Int32]) async -> [Int32: [AXMenuBarChildSendable]] {
@@ -195,9 +267,14 @@ private final class MenuBarAXScanner: @unchecked Sendable {
                     continuation.resume(returning: [:])
                     return
                 }
+                let displayFrames = ScreenMenuBarBounds.activeDisplayQuartzFrames()
                 var out: [Int32: [AXMenuBarChildSendable]] = [:]
                 for pid in pids {
-                    out[pid] = self.readExtrasSync(for: pid, isMenuBarAgent: false).children
+                    out[pid] = self.readExtrasSync(
+                        for: pid,
+                        isMenuBarAgent: false,
+                        screenQuartzFrames: displayFrames
+                    ).children
                 }
                 continuation.resume(returning: out)
             }
@@ -214,6 +291,44 @@ private struct CapturedGlyphResult: Sendable {
     let pixelHash: UInt64
 }
 
+private struct RGBAGlyphBuffer: Sendable {
+    let width: Int
+    let height: Int
+    var pixels: [UInt8]
+
+    var bytesPerRow: Int { width * 4 }
+
+    init?(cgImage: CGImage) {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard (1...1024).contains(w), (1...1024).contains(h) else { return nil }
+        let bpr = w * 4
+        var data = [UInt8](repeating: 0, count: h * bpr)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &data,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        self.width = w
+        self.height = h
+        self.pixels = data
+    }
+
+    init(width: Int, height: Int, pixels: [UInt8]) {
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+}
+
 private struct OverflowGlyphMask: Sendable {
     let width: Int
     let height: Int
@@ -224,6 +339,7 @@ private struct OverflowGlyphMask: Sendable {
     let minY: Int
     let maxY: Int
     let alphas: [Float]
+    let fullGrid48x48: [Float]
 }
 
 private enum OverflowChevronVisualMatcher {
@@ -263,7 +379,8 @@ private enum OverflowChevronVisualMatcher {
                 NSGraphicsContext.restoreGraphicsState()
 
                 if let cg = ctx.makeImage(),
-                   let mask = extractGlyphMask(from: cg, requireAchromatic: false) {
+                   let buf = RGBAGlyphBuffer(cgImage: cg),
+                   let mask = extractGlyphMask(from: buf, requireAchromatic: false) {
                     masks.append(mask)
                 }
             }
@@ -271,26 +388,12 @@ private enum OverflowChevronVisualMatcher {
         return masks
     }
 
-    nonisolated static func extractGlyphMask(from cgImage: CGImage, requireAchromatic: Bool) -> OverflowGlyphMask? {
-        let w = cgImage.width
-        let h = cgImage.height
+    nonisolated static func extractGlyphMask(from buf: RGBAGlyphBuffer, requireAchromatic: Bool) -> OverflowGlyphMask? {
+        let w = buf.width
+        let h = buf.height
         guard (1...1024).contains(w), (1...1024).contains(h) else { return nil }
-
-        let bytesPerRow = w * 4
-        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytesPerRow = buf.bytesPerRow
+        let pixels = buf.pixels
 
         var maxAlpha: UInt8 = 0
         for idx in stride(from: 3, to: pixels.count, by: 4) {
@@ -343,6 +446,7 @@ private enum OverflowChevronVisualMatcher {
             }
         }
 
+        let fullGrid = resample48x48(alphas: alphas, width: gw, height: gh)
         return OverflowGlyphMask(
             width: gw,
             height: gh,
@@ -352,15 +456,27 @@ private enum OverflowChevronVisualMatcher {
             maxX: maxX,
             minY: minY,
             maxY: maxY,
-            alphas: alphas
+            alphas: alphas,
+            fullGrid48x48: fullGrid
         )
     }
 
-    nonisolated private static func resample48x48(_ mask: OverflowGlyphMask, startX: Int = 0, endX: Int? = nil) -> [Float] {
+    nonisolated static func extractGlyphMask(from cgImage: CGImage, requireAchromatic: Bool) -> OverflowGlyphMask? {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return nil }
+        return extractGlyphMask(from: buf, requireAchromatic: requireAchromatic)
+    }
+
+    nonisolated private static func resample48x48(
+        alphas: [Float],
+        width: Int,
+        height: Int,
+        startX: Int = 0,
+        endX: Int? = nil
+    ) -> [Float] {
         let sx0 = max(0, startX)
-        let sx1 = min(mask.width, endX ?? mask.width)
+        let sx1 = min(width, endX ?? width)
         let sliceW = max(1, sx1 - sx0)
-        let sliceH = max(1, mask.height)
+        let sliceH = max(1, height)
         let outSize = 48
         var out = [Float](repeating: 0, count: outSize * outSize)
 
@@ -376,10 +492,10 @@ private enum OverflowChevronVisualMatcher {
                 let x1 = min(sx1 - 1, x0 + 1)
                 let tx = Float(fx - Double(x0))
 
-                let a00 = mask.alphas[y0 * mask.width + x0]
-                let a10 = mask.alphas[y0 * mask.width + x1]
-                let a01 = mask.alphas[y1 * mask.width + x0]
-                let a11 = mask.alphas[y1 * mask.width + x1]
+                let a00 = alphas[y0 * width + x0]
+                let a10 = alphas[y0 * width + x1]
+                let a01 = alphas[y1 * width + x0]
+                let a11 = alphas[y1 * width + x1]
 
                 let top = a00 + (a10 - a00) * tx
                 let bot = a01 + (a11 - a01) * tx
@@ -399,36 +515,40 @@ private enum OverflowChevronVisualMatcher {
         return maxSum > 0 ? (minSum / maxSum) : 0
     }
 
-    nonisolated static func isOverflowChevronImage(_ cgImage: CGImage, references: [OverflowGlyphMask]) -> Bool {
+    nonisolated static func isOverflowChevronBuffer(_ buf: RGBAGlyphBuffer, references: [OverflowGlyphMask]) -> Bool {
         guard !references.isEmpty,
-              let cand = extractGlyphMask(from: cgImage, requireAchromatic: true) else {
+              let cand = extractGlyphMask(from: buf, requireAchromatic: true) else {
             return false
         }
         let candAspect = Double(cand.width) / Double(cand.height)
-        let candGrid = resample48x48(cand)
+        let candGrid = cand.fullGrid48x48
 
         for ref in references {
             let refAspect = Double(ref.width) / Double(ref.height)
             let ratio = candAspect / max(0.01, refAspect)
 
             if abs(ratio - 1.0) <= 0.10 {
-                let refGrid = resample48x48(ref)
-                if weightedIoU(candGrid, refGrid) >= 0.94 {
+                if weightedIoU(candGrid, ref.fullGrid48x48) >= 0.94 {
                     return true
                 }
             } else if ratio >= 0.55 && ratio < 0.98 && cand.minY > 0 && cand.maxY < cand.fullHeight - 1 {
                 let clippedW = max(2, min(ref.width, Int((ratio * Double(ref.width)).rounded())))
                 if cand.maxX >= cand.fullWidth - 1 {
-                    let refLeft = resample48x48(ref, startX: 0, endX: clippedW)
+                    let refLeft = resample48x48(alphas: ref.alphas, width: ref.width, height: ref.height, startX: 0, endX: clippedW)
                     if weightedIoU(candGrid, refLeft) >= 0.94 { return true }
                 }
                 if cand.minX <= 0 {
-                    let refRight = resample48x48(ref, startX: ref.width - clippedW, endX: ref.width)
+                    let refRight = resample48x48(alphas: ref.alphas, width: ref.width, height: ref.height, startX: ref.width - clippedW, endX: ref.width)
                     if weightedIoU(candGrid, refRight) >= 0.94 { return true }
                 }
             }
         }
         return false
+    }
+
+    nonisolated static func isOverflowChevronImage(_ cgImage: CGImage, references: [OverflowGlyphMask]) -> Bool {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return false }
+        return isOverflowChevronBuffer(buf, references: references)
     }
 }
 
@@ -441,7 +561,39 @@ final class MenuBarCatalogService {
     private(set) var lastOverflowButtonElement: AXUIElement?
     private(set) var lastOverflowIndicatorMinX: Double?
     private(set) var lastOverflowIndicatorFrames: [CGRect] = []
+    private(set) var lastObservedClockFrames: [CGRect] = []
+    private(set) var lastObservedControlCenterFrames: [CGRect] = []
     private(set) var lastLiveActivityFrames: [CGRect] = []
+    private var glyphFingerprintsByCanonicalID: [String: [UInt8]] = [:]
+    private var pendingVisualBadgeUpdatedIDs: Set<String> = []
+    private var lastCapturedAspectByCanonicalID: [String: Double] = [:]
+    var visualBadgeDiffThresholdPercent: Double? = nil
+
+    func consumeVisuallyUpdatedCanonicalIDs() -> Set<String> {
+        let out = pendingVisualBadgeUpdatedIDs
+        pendingVisualBadgeUpdatedIDs.removeAll()
+        return out
+    }
+
+    private nonisolated static func downsampleRGBA16x16(cgImage: CGImage) -> [UInt8]? {
+        let dim = GlyphPixelDiffDetector.sampleDimension
+        var buf = [UInt8](repeating: 0, count: GlyphPixelDiffDetector.expectedByteCount)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dim, height: dim))
+        return buf
+    }
     private(set) var lastLiveActivityIsExpanded: Bool = false
     private var lastLiveActivitySignature: String = ""
     private var liveActivityTransitionUntil: Date = .distantPast
@@ -458,6 +610,7 @@ final class MenuBarCatalogService {
     }
     var currentL10n: L10n = L10n(language: .system)
     var onDiskCacheHydrated: (() -> Void)?
+    var onSnapshotsUpdated: (() -> Void)?
     private var appIconCache: [String: NSImage] = [:]
     private var previousSignatures: [String: String] = [:]
     private var lastUpdateTriggerAt: [String: Date] = [:]
@@ -500,6 +653,7 @@ final class MenuBarCatalogService {
     private var hasConfirmedLiveScreenCapture: Bool = false
     private var lastScreenRecordingWindowProbeAt: Date = .distantPast
     private var cachedFallbackScreenRecordingGranted: Bool = false
+    private var cachedAppMenuRightEdge: (pid: Int32, screenMinX: CGFloat, screenTopY: CGFloat, value: CGFloat?, displayID: CGDirectDisplayID?, cachedAt: TimeInterval)?
     private let overflowReferenceMasks: [OverflowGlyphMask]
 
     private let diskIndexFilename = "index.v11.json"
@@ -535,6 +689,10 @@ final class MenuBarCatalogService {
 
     func invalidateCaptureGeneration() {
         captureGenerationGate.advance()
+    }
+
+    func invalidateFrontmostAppMenuCache() {
+        cachedAppMenuRightEdge = nil
     }
 
     func invalidateFocusSnapshots() {
@@ -661,10 +819,11 @@ final class MenuBarCatalogService {
                 }
                 guard let imgSource = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
                       let cgImage = CGImageSourceCreateImageAtIndex(imgSource, 0, nil),
-                      Self.isUsableGlyphCGImage(cgImage),
-                      !Self.isClippedEdgeSliverCGImage(cgImage),
-                      !Self.isNeighborContaminatedEdgeCropCGImage(cgImage),
-                      !OverflowChevronVisualMatcher.isOverflowChevronImage(cgImage, references: overflowRefs) else {
+                      let buf = RGBAGlyphBuffer(cgImage: cgImage),
+                      Self.isUsableGlyph(buf),
+                      !Self.isClippedEdgeSliver(buf),
+                      !Self.isNeighborContaminatedEdgeCrop(buf),
+                      !OverflowChevronVisualMatcher.isOverflowChevronBuffer(buf, references: overflowRefs) else {
                     cleanedDiskIndex.removeValue(forKey: canonicalID)
                     try? fm.removeItem(at: fileURL)
                     purgedAny = true
@@ -677,7 +836,7 @@ final class MenuBarCatalogService {
                         width: meta.width,
                         height: meta.height,
                         isTemplate: meta.isTemplate,
-                        pixelHash: Self.pixelHash(of: cgImage)
+                        pixelHash: Self.pixelHash(of: buf)
                     )
                 )
             }
@@ -701,6 +860,7 @@ final class MenuBarCatalogService {
                 }
                 if addedAny {
                     self.onDiskCacheHydrated?()
+                    self.onSnapshotsUpdated?()
                 }
             }
         }
@@ -723,35 +883,38 @@ final class MenuBarCatalogService {
         CGImageDestinationFinalize(dest)
     }
 
-    private nonisolated static func pixelHash(of cgImage: CGImage) -> UInt64 {
-        let tw = min(24, max(1, cgImage.width))
-        let th = min(24, max(1, cgImage.height))
-        let bytesPerRow = tw * 4
-        var pixels = [UInt8](repeating: 0, count: th * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: tw,
-            height: th,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return UInt64(cgImage.width) ^ (UInt64(cgImage.height) << 32)
-        }
-        ctx.interpolationQuality = .low
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+    private nonisolated static func pixelHash(of buf: RGBAGlyphBuffer) -> UInt64 {
+        let w = buf.width
+        let h = buf.height
+        let tw = min(24, max(1, w))
+        let th = min(24, max(1, h))
+        let bpr = buf.bytesPerRow
+        let pixels = buf.pixels
         var hash: UInt64 = 14695981039346656037
-        hash ^= UInt64(cgImage.width)
+        hash ^= UInt64(w)
         hash &*= 1099511628211
-        hash ^= UInt64(cgImage.height)
+        hash ^= UInt64(h)
         hash &*= 1099511628211
-        for b in pixels {
-            hash ^= UInt64(b)
-            hash &*= 1099511628211
+        for sy in 0..<th {
+            let y = th > 1 ? (sy * (h - 1)) / (th - 1) : 0
+            let rowBase = y * bpr
+            for sx in 0..<tw {
+                let x = tw > 1 ? (sx * (w - 1)) / (tw - 1) : 0
+                let i = rowBase + x * 4
+                for c in 0..<4 {
+                    hash ^= UInt64(pixels[i + c])
+                    hash &*= 1099511628211
+                }
+            }
         }
         return hash
+    }
+
+    private nonisolated static func pixelHash(of cgImage: CGImage) -> UInt64 {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else {
+            return UInt64(cgImage.width) ^ (UInt64(cgImage.height) << 32)
+        }
+        return pixelHash(of: buf)
     }
 
     func hasAccessibilityPermission(prompt: Bool = false) -> Bool {
@@ -811,17 +974,45 @@ final class MenuBarCatalogService {
         }
     }
 
-    func frontmostAppMenuRightEdge() -> CGFloat? {
+    func frontmostAppMenuRightEdge(on targetScreen: NSScreen? = nil) -> CGFloat? {
+        guard let info = frontmostAppMenuInfo() else { return nil }
+        if let targetScreen,
+           let menuDisplayID = info.displayID,
+           let targetDisplayID = ScreenMenuBarBounds.displayID(for: targetScreen),
+           menuDisplayID != targetDisplayID {
+            return nil
+        }
+        return info.rightEdgeX
+    }
+
+    func frontmostAppMenuInfo() -> (rightEdgeX: CGFloat, displayID: CGDirectDisplayID?)? {
         guard AXIsProcessTrusted(),
               let menuApp = NSWorkspace.shared.menuBarOwningApplication ?? NSWorkspace.shared.frontmostApplication else {
             return nil
         }
-        let appAX = AXUIElementCreateApplication(menuApp.processIdentifier)
+        let pid = menuApp.processIdentifier
+        let screens = NSScreen.screens
+        let primaryH = screens.first?.frame.height ?? 0
+        let activeScreen = NSScreen.main ?? screens.first
+        let activeQFrame = activeScreen.map { ScreenMenuBarBounds.quartzFrame(of: $0, primaryHeight: primaryH) }
+        let screenMinX = activeQFrame?.minX ?? 0
+        let screenTopY = activeQFrame?.minY ?? 0
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedAppMenuRightEdge,
+           cached.pid == pid,
+           abs(cached.screenMinX - screenMinX) < 1.0,
+           abs(cached.screenTopY - screenTopY) < 1.0,
+           now - cached.cachedAt < 1.2 {
+            return cached.value.map { ($0, cached.displayID) }
+        }
+
+        let appAX = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appAX, 0.15)
         var menuBarRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appAX, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
               let menuRaw = menuBarRef,
               CFGetTypeID(menuRaw) == AXUIElementGetTypeID() else {
+            cachedAppMenuRightEdge = (pid, screenMinX, screenTopY, nil, nil, now)
             return nil
         }
         let menuBar = unsafeDowncast(menuRaw, to: AXUIElement.self)
@@ -829,27 +1020,48 @@ final class MenuBarCatalogService {
         var childrenRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
               let children = childrenRef as? [AXUIElement] else {
+            cachedAppMenuRightEdge = (pid, screenMinX, screenTopY, nil, nil, now)
             return nil
         }
 
-        var maxRightX: CGFloat = 0
+        var maxRightX: CGFloat?
+        var matchedScreenMinX = screenMinX
+        var matchedDisplayID: CGDirectDisplayID?
         for child in children {
             AXUIElementSetMessagingTimeout(child, 0.12)
             if let origin = Self.copyPointAttributeStatic(child, attribute: kAXPositionAttribute as CFString),
                let size = Self.copySizeAttributeStatic(child, attribute: kAXSizeAttribute as CFString),
                size.width > 1,
-               size.width < 500,
-               origin.y >= -10,
-               origin.y < 60 {
-                maxRightX = max(maxRightX, origin.x + size.width)
+               size.width < 500 {
+                let childRect = CGRect(origin: origin, size: size)
+                guard let childScreen = ScreenMenuBarBounds.quartzScreen(for: childRect, in: screens) else {
+                    continue
+                }
+                let qFrame = ScreenMenuBarBounds.quartzFrame(of: childScreen, primaryHeight: primaryH)
+                guard origin.y >= qFrame.minY - 12.0, origin.y < qFrame.minY + 64.0 else {
+                    continue
+                }
+                let right = origin.x + size.width
+                if maxRightX == nil || right > (maxRightX ?? -.infinity) {
+                    maxRightX = right
+                    matchedScreenMinX = qFrame.minX
+                    matchedDisplayID = ScreenMenuBarBounds.displayID(for: childScreen)
+                }
             }
         }
-        guard maxRightX > 20 else { return nil }
+        guard let rawRightX = maxRightX, rawRightX > matchedScreenMinX + 20.0 else {
+            cachedAppMenuRightEdge = (pid, screenMinX, screenTopY, nil, nil, now)
+            return nil
+        }
+        let resolved: CGFloat
         if let bid = menuApp.bundleIdentifier,
            AppCompatibilityRegistry.usesShortAppMenuBarWidthHint(bundleID: bid) {
-            return min(maxRightX, 280.0)
+            resolved = min(rawRightX, matchedScreenMinX + 280.0)
+        } else {
+            resolved = rawRightX
         }
-        return maxRightX
+        cachedAppMenuRightEdge = (pid, screenMinX, screenTopY, resolved, matchedDisplayID, now)
+        return (resolved, matchedDisplayID)
     }
 
     private struct WindowCandidate {
@@ -925,6 +1137,12 @@ final class MenuBarCatalogService {
         }
     }
 
+    func currentMenuBarWindowSignatureAsync() async -> [MenuBarWindowEntrySignature] {
+        await axScanner.runOffMain { [self] in
+            self.currentMenuBarWindowSignature()
+        }
+    }
+
     nonisolated fileprivate static func mergedMenuBarRawWindows() -> (serverIDs: Set<UInt32>, windows: [[String: Any]]) {
         let serverInfo = windowServerMenuBarWindowInfoList()
 
@@ -981,17 +1199,19 @@ final class MenuBarCatalogService {
         boundaries: DividerBoundaries,
         ownWindowNumbers: Set<UInt32>,
         profile: BarProfile,
-        preferredMenuBarPositions: [String: Double] = [:],
         ignoreDividerGeometryForSavedRules: Bool = false,
         defaultSectionForUnsaved: MenuBarSection = .alwaysShown,
         onlyPIDs: Set<Int32>? = nil
     ) async -> [MenuBarItemSnapshot] {
+        let screenQuartzFrames = ScreenMenuBarBounds.allQuartzFrames()
         var newAXMap: [String: AXUIElement] = [:]
         var sawOverflowIndicator = false
         var overflowIsExpanded = false
         var overflowButtonElement: AXUIElement?
         var overflowIndicatorX: Double?
         var overflowFrames: [CGRect] = []
+        var observedClockFrames: [CGRect] = []
+        var observedControlCenterFrames: [CGRect] = []
         var liveActivityFrames: [CGRect] = []
         var liveActivityIsExpanded = false
         let myPID = ProcessInfo.processInfo.processIdentifier
@@ -1062,7 +1282,8 @@ final class MenuBarCatalogService {
             myBundleID: myBundleID,
             alwaysScannedBundleCheck: alwaysScannedPIDs,
             knownOrSavedPIDs: knownOrSavedPIDs,
-            emptySkipPIDs: emptySkipPIDs
+            emptySkipPIDs: emptySkipPIDs,
+            screenQuartzFrames: screenQuartzFrames
         )
         let serverMenuBarWindowIDs = scannerOutput.serverIDs
         var windowCandidates: [WindowCandidate] = []
@@ -1084,7 +1305,7 @@ final class MenuBarCatalogService {
                     && (raw.layer == 25 || raw.layer == 101)
                     && !raw.windowName.isEmpty
                 guard isNamedStackedServerWindow else { continue }
-                effectiveWindowBounds = CGRect(x: -100, y: 0, width: 24, height: 24)
+                effectiveWindowBounds = ScreenMenuBarBounds.offscreenSentinelRect()
             } else {
                 effectiveWindowBounds = raw.bounds
             }
@@ -1212,7 +1433,8 @@ final class MenuBarCatalogService {
                             role: "AXMenuBarItem",
                             subrole: child.subrole,
                             identifier: child.identifier,
-                            frame: child.frame
+                            frame: child.frame,
+                            screenQuartzFrames: screenQuartzFrames
                         ) {
                             liveActivityIsExpanded = true
                         } else if child.frame.width > 0 && child.frame.height > 0 {
@@ -1278,7 +1500,7 @@ final class MenuBarCatalogService {
                     } else if child.frame.width > 1.5 {
                         effectiveBounds = child.frame
                     } else if hasMetadata {
-                        effectiveBounds = CGRect(x: -100, y: 0, width: 24, height: 24)
+                        effectiveBounds = ScreenMenuBarBounds.offscreenSentinelRect(validScreenMinX: validScreenMinX)
                     } else {
                         continue
                     }
@@ -1348,6 +1570,15 @@ final class MenuBarCatalogService {
                         isOffscreen: classification.isOffscreen
                     )
                     newAXMap[snap.id] = child.elementBox.element
+                    if !snap.isOffscreen && snap.bounds.width > 4 && snap.bounds.height > 4 {
+                        if snap.key.axIdentifier == "ControlCenter.Clock" {
+                            observedClockFrames.append(snap.bounds.cgRect)
+                        } else if snap.bundleIdentifier == "com.apple.controlcenter"
+                            && (snap.key.axIdentifier.localizedCaseInsensitiveContains("bento")
+                                || snap.key.axIdentifier.localizedCaseInsensitiveContains("controlcenter")) {
+                            observedControlCenterFrames.append(snap.bounds.cgRect)
+                        }
+                    }
                     snapshots.append(snap)
                 }
             }
@@ -1474,6 +1705,12 @@ final class MenuBarCatalogService {
             self.lastOverflowButtonElement = overflowButtonElement
             self.lastOverflowIndicatorMinX = overflowIndicatorX
             self.lastOverflowIndicatorFrames = overflowFrames
+            if !observedClockFrames.isEmpty {
+                self.lastObservedClockFrames = observedClockFrames
+            }
+            if !observedControlCenterFrames.isEmpty {
+                self.lastObservedControlCenterFrames = observedControlCenterFrames
+            }
             let compactLiveActivityFrames = liveActivityFrames.filter { $0.width <= MenuBarLiveActivityClassifier.defaultCompactPillMaxWidth && $0.height <= MenuBarLiveActivityClassifier.defaultMenuBarMaxHeight }
             let newLiveActivitySig = MenuBarLiveActivityClassifier.stateSignature(
                 isExpanded: liveActivityIsExpanded,
@@ -1680,32 +1917,25 @@ final class MenuBarCatalogService {
 
         var obstructedSnapshotIDs = Set<String>()
         let paddedOwnFrames = ownStatusItemFrames.map { $0.insetBy(dx: -3.0, dy: 0) }
-        let notchMinXByScreen = NSScreen.screens.compactMap { screen -> (minX: CGFloat, maxX: CGFloat, notchLeftX: CGFloat, notchRightX: CGFloat)? in
-            guard let auxR = screen.auxiliaryTopRightArea else { return nil }
-            let auxLMax = screen.auxiliaryTopLeftArea?.maxX ?? 0
-            return (screen.frame.minX, screen.frame.maxX, auxLMax, auxR.minX)
-        }
-        let overflowX = lastScanSawOverflowIndicator ? lastOverflowIndicatorMinX : nil
-        let overflowRightEdge = overflowFrames.map { Double($0.maxX) }.max() ?? ((overflowX ?? 0) + 22.0)
+        let screensSnapshot = NSScreen.screens
 
         for (idx, item) in onscreenItems.enumerated() {
             let r = item.bounds.cgRect
-            var isCleanlyLeftOfNotch = false
-            if let notch = notchMinXByScreen.first(where: { r.midX >= $0.minX && r.midX <= $0.maxX }) {
-                let intersectsPhysicalNotch = r.minX < notch.notchRightX + 4.0 && r.maxX > notch.notchLeftX - 2.0
-                if intersectsPhysicalNotch || r.minX < 4.0 {
-                    obstructedSnapshotIDs.insert(item.id)
-                    continue
-                }
-                if r.maxX <= notch.notchLeftX - 2.0 {
-                    // Icon sits cleanly on the left side of the physical notch (on macOS 27, expanded status
-                    // items take over the left menu strip cleanly without app menus overlapping them).
-                    isCleanlyLeftOfNotch = true
-                }
+            let zones = ScreenMenuBarBounds.topBarZones(forQuartzRect: r, in: screensSnapshot)
+            if zones.intersectsPhysicalNotch(r) || Double(r.minX) < zones.screenMinX + 4.0 {
+                obstructedSnapshotIDs.insert(item.id)
+                continue
             }
+            let isCleanlyLeftOfNotch = zones.isCleanlyLeftOfNotch(r)
             if stripDecision != .allowUncachedTargetedCompatOnly,
                !isCleanlyLeftOfNotch,
-               let overflowX, overflowX > 20.0, Double(r.minX) < overflowRightEdge + 4.0 {
+               lastScanSawOverflowIndicator,
+               let sameOverflowRight = ScreenMenuBarBounds.sameScreenOverflowRightEdge(
+                   for: r,
+                   overflowFrames: overflowFrames,
+                   in: screensSnapshot
+               ),
+               Double(r.minX) < sameOverflowRight + 4.0 {
                 obstructedSnapshotIDs.insert(item.id)
                 continue
             }
@@ -1743,6 +1973,7 @@ final class MenuBarCatalogService {
             // with native transparency, ignoreGlobalClipSingleWindow & ignoreShadowsSingleWindow (zero wallpaper box!).
             // Strictly verify `owningApplication?.processID == item.pid` so a mismatched/recycled windowID
             // can never capture another app's glyph (e.g. Maccy capturing QQ).
+            var phase1ACaptures: [(canonicalID: String, cgImage: CGImage, logicalWidth: Double, logicalHeight: Double)] = []
             for item in onscreenItems where !obstructedSnapshotIDs.contains(item.id)
                 && !item.isSystemItem
                 && item.windowID > 0 {
@@ -1765,25 +1996,38 @@ final class MenuBarCatalogService {
                 }
 
                 if let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
-                   Self.isAspectRatioCompatible(cgImage: cgImage, targetWidth: item.bounds.width, targetHeight: item.bounds.height),
-                   let processed = Self.processMenuBarGlyphCGImage(
-                       from: cgImage,
-                       stripOpaqueMenuBarBackdrop: true,
-                       overflowRefs: overflowRefs
-                   ) {
-                    let processedCG = processed.cgImage
-                    let hash = Self.pixelHash(of: processedCG)
-                    capturedCanonicalIDs.insert(item.key.canonicalID)
-                    capturedResults.append(
-                        CapturedGlyphResult(
-                            canonicalID: item.key.canonicalID,
-                            cgImage: processedCG,
-                            logicalWidth: item.bounds.width,
-                            logicalHeight: item.bounds.height,
-                            isTemplate: processed.isTemplate,
-                            pixelHash: hash
-                        )
-                    )
+                   Self.isAspectRatioCompatible(cgImage: cgImage, targetWidth: item.bounds.width, targetHeight: item.bounds.height) {
+                    phase1ACaptures.append((item.key.canonicalID, cgImage, item.bounds.width, item.bounds.height))
+                }
+            }
+            if !phase1ACaptures.isEmpty {
+                let pending1A = phase1ACaptures
+                let batch1A = await Task.detached(priority: .userInitiated) {
+                    var out: [CapturedGlyphResult] = []
+                    out.reserveCapacity(pending1A.count)
+                    for entry in pending1A {
+                        if let processed = Self.processMenuBarGlyphCGImage(
+                            from: entry.cgImage,
+                            stripOpaqueMenuBarBackdrop: true,
+                            overflowRefs: overflowRefs
+                        ) {
+                            out.append(
+                                CapturedGlyphResult(
+                                    canonicalID: entry.canonicalID,
+                                    cgImage: processed.cgImage,
+                                    logicalWidth: entry.logicalWidth,
+                                    logicalHeight: entry.logicalHeight,
+                                    isTemplate: processed.isTemplate,
+                                    pixelHash: processed.pixelHash
+                                )
+                            )
+                        }
+                    }
+                    return out
+                }.value
+                for res in batch1A {
+                    capturedCanonicalIDs.insert(res.canonicalID)
+                    capturedResults.append(res)
                 }
             }
 
@@ -1796,13 +2040,17 @@ final class MenuBarCatalogService {
                         continue
                     }
                     if stripDecision == .allowUncachedRightOfOverflowOnly {
-                        // `onscreenItems` already filtered out obstructed items (physical notch, app menus,
-                        // overflow chevrons, and Live Activity). Allow both right-of-overflow items AND items
-                        // sitting cleanly to the left of the physical notch.
                         let r = item.bounds.cgRect
-                        let notchForItem = notchMinXByScreen.first(where: { r.midX >= $0.minX && r.midX <= $0.maxX })
-                        let isCleanlyLeftOfNotch = notchForItem.map { r.maxX <= $0.notchLeftX - 2.0 } ?? false
-                        if !isCleanlyLeftOfNotch, let overflowX, overflowX > 20.0, Double(item.bounds.x) < overflowRightEdge + 4.0 {
+                        let zones = ScreenMenuBarBounds.topBarZones(forQuartzRect: r, in: screensSnapshot)
+                        let isCleanlyLeftOfNotch = zones.isCleanlyLeftOfNotch(r)
+                        if !isCleanlyLeftOfNotch,
+                           lastScanSawOverflowIndicator,
+                           let sameOverflowRight = ScreenMenuBarBounds.sameScreenOverflowRightEdge(
+                               for: r,
+                               overflowFrames: overflowFrames,
+                               in: screensSnapshot
+                           ),
+                           Double(item.bounds.x) < sameOverflowRight + 4.0 {
                             continue
                         }
                     } else if stripDecision == .allowUncachedTargetedCompatOnly {
@@ -1895,8 +2143,7 @@ final class MenuBarCatalogService {
                         ).intersection(CGRect(x: 0, y: 0, width: stripImage.width, height: stripImage.height))
 
                         guard cropRect.width >= 4, cropRect.height >= 4,
-                              let slice = stripImage.cropping(to: cropRect),
-                              !Self.isCGImageEffectivelyBlank(slice) else {
+                              let slice = stripImage.cropping(to: cropRect) else {
                             continue
                         }
                         if let processed = Self.processMenuBarGlyphCGImage(
@@ -1904,7 +2151,6 @@ final class MenuBarCatalogService {
                             stripOpaqueMenuBarBackdrop: true,
                             overflowRefs: overflowRefs
                         ) {
-                            let hash = Self.pixelHash(of: processed.cgImage)
                             out.append(
                                 CapturedGlyphResult(
                                     canonicalID: item.key.canonicalID,
@@ -1912,7 +2158,7 @@ final class MenuBarCatalogService {
                                     logicalWidth: b.width,
                                     logicalHeight: Double(cropH),
                                     isTemplate: processed.isTemplate,
-                                    pixelHash: hash
+                                    pixelHash: processed.pixelHash
                                 )
                             )
                         }
@@ -1932,6 +2178,7 @@ final class MenuBarCatalogService {
                     scMenuBarWindowsByPID[ownerPID, default: []].append(win)
                 }
 
+                var phase2Captures: [(canonicalID: String, cgImage: CGImage, logicalWidth: Double, logicalHeight: Double)] = []
                 for item in uncachedOffscreenItems {
                     let scWindow: SCWindow? = (item.windowID > 0 ? scWindowsByID[item.windowID] : nil)
                         ?? (scMenuBarWindowsByPID[item.pid]?.count == 1 ? scMenuBarWindowsByPID[item.pid]?[0] : nil)
@@ -1949,29 +2196,39 @@ final class MenuBarCatalogService {
                     if #available(macOS 14.2, *) {
                         config.ignoreGlobalClipSingleWindow = true
                     }
-                    if let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
-                       !Self.isCGImageEffectivelyBlank(cgImage),
-                       let processed = Self.processMenuBarGlyphCGImage(
-                           from: cgImage,
-                           stripOpaqueMenuBarBackdrop: true,
-                           overflowRefs: overflowRefs
-                       ),
-                       // Trust clean monochrome masks and natively transparent single-window captures;
-                       // otherwise fall back to the app's own icon.
-                       (processed.isTemplate || processed.hadTransparentBackdrop) {
-                        let processedCG = processed.cgImage
-                        let hash = Self.pixelHash(of: processedCG)
-                        capturedResults.append(
-                            CapturedGlyphResult(
-                                canonicalID: item.key.canonicalID,
-                                cgImage: processedCG,
-                                logicalWidth: wPt,
-                                logicalHeight: hPt,
-                                isTemplate: processed.isTemplate,
-                                pixelHash: hash
-                            )
-                        )
+                    if let cgImage = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                        phase2Captures.append((item.key.canonicalID, cgImage, wPt, hPt))
                     }
+                }
+                if !phase2Captures.isEmpty {
+                    let pending2 = phase2Captures
+                    let batch2 = await Task.detached(priority: .userInitiated) {
+                        var out: [CapturedGlyphResult] = []
+                        out.reserveCapacity(pending2.count)
+                        for entry in pending2 {
+                            if let processed = Self.processMenuBarGlyphCGImage(
+                                from: entry.cgImage,
+                                stripOpaqueMenuBarBackdrop: true,
+                                overflowRefs: overflowRefs
+                            ),
+                               // Trust clean monochrome masks and natively transparent single-window captures;
+                               // otherwise fall back to the app's own icon.
+                               (processed.isTemplate || processed.hadTransparentBackdrop) {
+                                out.append(
+                                    CapturedGlyphResult(
+                                        canonicalID: entry.canonicalID,
+                                        cgImage: processed.cgImage,
+                                        logicalWidth: entry.logicalWidth,
+                                        logicalHeight: entry.logicalHeight,
+                                        isTemplate: processed.isTemplate,
+                                        pixelHash: processed.pixelHash
+                                    )
+                                )
+                            }
+                        }
+                        return out
+                    }.value
+                    capturedResults.append(contentsOf: batch2)
                 }
             }
 
@@ -1992,6 +2249,7 @@ final class MenuBarCatalogService {
 
             if !capturedResults.isEmpty {
                 hasConfirmedLiveScreenCapture = true
+                onSnapshotsUpdated?()
                 let capturedAt = Date()
                 var indexChanged = false
                 var pendingDiskWrites: [(cgImage: CGImage, filename: String)] = []
@@ -2005,6 +2263,26 @@ final class MenuBarCatalogService {
                     snapshotCacheByCanonicalID[item.canonicalID] = nsImage
                     staleGlyphCanonicalIDs.remove(item.canonicalID)
                     lastCapturedAtByCanonicalID[item.canonicalID] = capturedAt
+                    let aspect = item.logicalWidth / max(1.0, item.logicalHeight)
+                    if let newFP = Self.downsampleRGBA16x16(cgImage: item.cgImage) {
+                        if !forceRecapture,
+                           let threshold = visualBadgeDiffThresholdPercent,
+                           let prevFP = glyphFingerprintsByCanonicalID[item.canonicalID],
+                           let prevAspect = lastCapturedAspectByCanonicalID[item.canonicalID],
+                           abs(aspect - prevAspect) <= 0.25 {
+                            let diff = GlyphPixelDiffDetector.differencePercent(
+                                previousRGBA16x16: prevFP,
+                                currentRGBA16x16: newFP
+                            )
+                            let lastTrigger = lastUpdateTriggerAt[item.canonicalID] ?? .distantPast
+                            if diff >= threshold && capturedAt.timeIntervalSince(lastTrigger) > 30.0 {
+                                lastUpdateTriggerAt[item.canonicalID] = capturedAt
+                                pendingVisualBadgeUpdatedIDs.insert(item.canonicalID)
+                            }
+                        }
+                        glyphFingerprintsByCanonicalID[item.canonicalID] = newFP
+                        lastCapturedAspectByCanonicalID[item.canonicalID] = aspect
+                    }
                     if let sig = pendingSignatureByCanonicalID.removeValue(forKey: item.canonicalID) {
                         lastCapturedSignatureByCanonicalID[item.canonicalID] = sig
                     }
@@ -2032,7 +2310,8 @@ final class MenuBarCatalogService {
                         lastWrittenGlyphHashByCanonicalID[item.canonicalID] = item.pixelHash
                         lastDiskWriteAtByCanonicalID[item.canonicalID] = capturedAt
                         pendingDiskWrites.append((item.cgImage, filename))
-                        if structuralMetaChanged || sizeChanged {
+                        let lastSeenStale = existingMeta.map { capturedAt.timeIntervalSince1970 - ($0.lastSeenAtEpoch ?? 0) > 86_400 } ?? true
+                        if structuralMetaChanged || sizeChanged || lastSeenStale {
                             diskIndex[item.canonicalID] = meta
                             indexChanged = true
                         }
@@ -2079,33 +2358,22 @@ final class MenuBarCatalogService {
         return changedItems
     }
 
-    /// Returns true if every sampled pixel in `cgImage` is fully transparent (Ice `isTransparent()` guard).
-    private nonisolated static func isCGImageEffectivelyBlank(_ cgImage: CGImage) -> Bool {
-        let w = cgImage.width
-        let h = cgImage.height
-        guard w >= 2, h >= 2 else { return true }
-        let bytesPerRow = w * 4
-        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return false
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+    private nonisolated static func isEffectivelyBlank(_ buf: RGBAGlyphBuffer) -> Bool {
+        guard buf.width >= 2, buf.height >= 2 else { return true }
         var nonEmpty = 0
-        for idx in stride(from: 3, to: pixels.count, by: 4) {
-            if pixels[idx] > 10 {
+        for idx in stride(from: 3, to: buf.pixels.count, by: 4) {
+            if buf.pixels[idx] > 10 {
                 nonEmpty += 1
                 if nonEmpty >= 4 { return false }
             }
         }
         return true
+    }
+
+    /// Returns true if every sampled pixel in `cgImage` is fully transparent (Ice `isTransparent()` guard).
+    private nonisolated static func isCGImageEffectivelyBlank(_ cgImage: CGImage) -> Bool {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return false }
+        return isEffectivelyBlank(buf)
     }
 
     /// Checks whether a running process currently exposes any menu bar window or AXExtrasMenuBar status item.
@@ -2140,7 +2408,7 @@ final class MenuBarCatalogService {
     func reconstructRunningSavedItem(
         canonicalID: String,
         savedSection: MenuBarSection,
-        app: NSRunningApplication,
+        app: RunningAppCache.Entry,
         instanceOrdinal: Int = 1
     ) -> MenuBarItemSnapshot {
         let baseCanonical = instanceOrdinal >= 2
@@ -2170,9 +2438,9 @@ final class MenuBarCatalogService {
             displayName: display,
             ownerName: ownerName,
             bundleIdentifier: bundleID,
-            pid: app.processIdentifier,
+            pid: app.pid,
             windowID: 0,
-            bounds: CodableRect(x: -100, y: 0, width: 24, height: 24),
+            bounds: CodableRect(ScreenMenuBarBounds.offscreenSentinelRect()),
             section: savedSection,
             isMovable: isItemMovable(bundleID: bundleID, rawTitle: display, axIdentifier: key.axIdentifier),
             isSystemItem: isSystemBundle(bundleID),
@@ -2183,7 +2451,7 @@ final class MenuBarCatalogService {
     func reconstructFromTemplate(
         _ template: PersistedStatusItemTemplate,
         savedSection: MenuBarSection,
-        app: NSRunningApplication,
+        app: RunningAppCache.Entry,
         instanceOrdinal: Int = 1
     ) -> MenuBarItemSnapshot {
         let bundleID = template.bundleIdentifier
@@ -2207,9 +2475,9 @@ final class MenuBarCatalogService {
             displayName: display,
             ownerName: ownerName,
             bundleIdentifier: bundleID,
-            pid: app.processIdentifier,
+            pid: app.pid,
             windowID: 0,
-            bounds: CodableRect(x: -100, y: 0, width: 24, height: 24),
+            bounds: CodableRect(ScreenMenuBarBounds.offscreenSentinelRect()),
             section: savedSection,
             isMovable: template.isMovable,
             isSystemItem: isSystemBundle(bundleID),
@@ -2228,25 +2496,12 @@ final class MenuBarCatalogService {
         return abs(projectedWidth - targetWidth) <= max(targetWidth * 0.08, 4.0)
     }
 
-    nonisolated static func isClippedEdgeSliverCGImage(_ cgImage: CGImage) -> Bool {
-        let w = cgImage.width
-        let h = cgImage.height
+    private nonisolated static func isClippedEdgeSliver(_ buf: RGBAGlyphBuffer) -> Bool {
+        let w = buf.width
+        let h = buf.height
         guard w >= 8, h >= 8 else { return false }
-        let bytesPerRow = w * 4
-        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return false
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytesPerRow = buf.bytesPerRow
+        let pixels = buf.pixels
 
         var minX = w
         var maxX = -1
@@ -2277,25 +2532,17 @@ final class MenuBarCatalogService {
         )
     }
 
-    nonisolated static func isNeighborContaminatedEdgeCropCGImage(_ cgImage: CGImage) -> Bool {
-        let w = cgImage.width
-        let h = cgImage.height
+    nonisolated static func isClippedEdgeSliverCGImage(_ cgImage: CGImage) -> Bool {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return false }
+        return isClippedEdgeSliver(buf)
+    }
+
+    private nonisolated static func isNeighborContaminatedEdgeCrop(_ buf: RGBAGlyphBuffer) -> Bool {
+        let w = buf.width
+        let h = buf.height
         guard w >= 16, w <= 120, h >= 16 else { return false }
-        let bytesPerRow = w * 4
-        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return false
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytesPerRow = buf.bytesPerRow
+        let pixels = buf.pixels
 
         var columnForegroundCounts = [Int](repeating: 0, count: w)
         for y in 0..<h {
@@ -2315,28 +2562,22 @@ final class MenuBarCatalogService {
         )
     }
 
+    nonisolated static func isNeighborContaminatedEdgeCropCGImage(_ cgImage: CGImage) -> Bool {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return false }
+        return isNeighborContaminatedEdgeCrop(buf)
+    }
+
     /// Bartender 7 blank & solid-wallpaper rejection (`FUN_100413180`):
-    /// downsamples to `<= 24x24` sRGB and rejects empty images or uniform solid wallpaper rectangles (>92% visible, luma/alpha range <= 7).
-    nonisolated static func isUsableGlyphCGImage(_ cgImage: CGImage) -> Bool {
-        let tw = min(24, cgImage.width)
-        let th = min(24, cgImage.height)
+    /// samples up to `<= 24x24` sRGB points directly from the decoded RGBA buffer and rejects empty images
+    /// or uniform solid wallpaper rectangles (>92% visible, luma/alpha range <= 7).
+    private nonisolated static func isUsableGlyph(_ buf: RGBAGlyphBuffer) -> Bool {
+        let w = buf.width
+        let h = buf.height
+        let tw = min(24, w)
+        let th = min(24, h)
         guard tw >= 1, th >= 1 else { return false }
-        let bytesPerRow = tw * 4
-        var pixels = [UInt8](repeating: 0, count: th * bytesPerRow)
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: tw,
-            height: th,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return true
-        }
-        ctx.interpolationQuality = .low
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        let bpr = buf.bytesPerRow
+        let pixels = buf.pixels
 
         var visible = 0
         var minLuma = 255
@@ -2344,18 +2585,24 @@ final class MenuBarCatalogService {
         var minAlpha = 255
         var maxAlpha = 0
 
-        for idx in stride(from: 0, to: pixels.count, by: 4) {
-            let a = Int(pixels[idx + 3])
-            guard a > 8 else { continue }
-            visible += 1
-            let r = Int(pixels[idx])
-            let g = Int(pixels[idx + 1])
-            let b = Int(pixels[idx + 2])
-            let luma = (299 * r + 587 * g + 114 * b) / 1000
-            if luma < minLuma { minLuma = luma }
-            if luma > maxLuma { maxLuma = luma }
-            if a < minAlpha { minAlpha = a }
-            if a > maxAlpha { maxAlpha = a }
+        for sy in 0..<th {
+            let y = th > 1 ? (sy * (h - 1)) / (th - 1) : 0
+            let rowBase = y * bpr
+            for sx in 0..<tw {
+                let x = tw > 1 ? (sx * (w - 1)) / (tw - 1) : 0
+                let idx = rowBase + x * 4
+                let a = Int(pixels[idx + 3])
+                guard a > 8 else { continue }
+                visible += 1
+                let r = Int(pixels[idx])
+                let g = Int(pixels[idx + 1])
+                let b = Int(pixels[idx + 2])
+                let luma = (299 * r + 587 * g + 114 * b) / 1000
+                if luma < minLuma { minLuma = luma }
+                if luma > maxLuma { maxLuma = luma }
+                if a < minAlpha { minAlpha = a }
+                if a > maxAlpha { maxAlpha = a }
+            }
         }
 
         if visible == 0 { return false }
@@ -2366,35 +2613,30 @@ final class MenuBarCatalogService {
         return true
     }
 
+    nonisolated static func isUsableGlyphCGImage(_ cgImage: CGImage) -> Bool {
+        guard let buf = RGBAGlyphBuffer(cgImage: cgImage) else { return true }
+        return isUsableGlyph(buf)
+    }
+
     /// Extracts transparent menu bar glyphs from macOS 27 display-composited slices off the main thread
-    /// so icons float natively on Liquid Glass without rectangular wallpaper boxes, rejecting blank/solid slices
-    /// and macOS 27's native `<<` overflow chevron.
+    /// using a SINGLE RGBA decode buffer across blank/sliver/contamination/chevron/hash checks.
     private nonisolated static func processMenuBarGlyphCGImage(
         from cgImage: CGImage,
         stripOpaqueMenuBarBackdrop: Bool,
         overflowRefs: [OverflowGlyphMask]
-    ) -> (cgImage: CGImage, isTemplate: Bool, hadTransparentBackdrop: Bool)? {
+    ) -> (cgImage: CGImage, isTemplate: Bool, hadTransparentBackdrop: Bool, pixelHash: UInt64)? {
         let w = cgImage.width
         let h = cgImage.height
-        guard w >= 4, h >= 4, Self.isUsableGlyphCGImage(cgImage) else {
+        guard w >= 4, h >= 4,
+              let inBuf = RGBAGlyphBuffer(cgImage: cgImage),
+              !Self.isEffectivelyBlank(inBuf),
+              Self.isUsableGlyph(inBuf) else {
             return nil
         }
 
-        let bytesPerRow = w * 4
-        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytesPerRow = inBuf.bytesPerRow
+        let pixels = inBuf.pixels
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         let cornerIndices = [
             0,
@@ -2513,6 +2755,14 @@ final class MenuBarCatalogService {
                 }
             }
 
+            let outBuf = RGBAGlyphBuffer(width: w, height: h, pixels: stripped)
+            guard Self.isUsableGlyph(outBuf),
+                  !Self.isClippedEdgeSliver(outBuf),
+                  !Self.isNeighborContaminatedEdgeCrop(outBuf),
+                  !OverflowChevronVisualMatcher.isOverflowChevronBuffer(outBuf, references: overflowRefs) else {
+                return nil
+            }
+            let hash = Self.pixelHash(of: outBuf)
             guard let outCtx = CGContext(
                 data: &stripped,
                 width: w,
@@ -2522,14 +2772,10 @@ final class MenuBarCatalogService {
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             ),
-               let outCG = outCtx.makeImage(),
-               Self.isUsableGlyphCGImage(outCG),
-               !Self.isClippedEdgeSliverCGImage(outCG),
-               !Self.isNeighborContaminatedEdgeCropCGImage(outCG),
-               !OverflowChevronVisualMatcher.isOverflowChevronImage(outCG, references: overflowRefs) else {
+               let outCG = outCtx.makeImage() else {
                 return nil
             }
-            return (outCG, isTemplateGlyph, hadTransparentBackdrop)
+            return (outCG, isTemplateGlyph, hadTransparentBackdrop, hash)
         } else {
             for y in 0..<h {
                 for x in 0..<w {
@@ -2551,13 +2797,14 @@ final class MenuBarCatalogService {
                 }
             }
             guard foregroundCount >= 6,
-                  !Self.isClippedEdgeSliverCGImage(cgImage),
-                  !Self.isNeighborContaminatedEdgeCropCGImage(cgImage),
-                  !OverflowChevronVisualMatcher.isOverflowChevronImage(cgImage, references: overflowRefs) else {
+                  !Self.isClippedEdgeSliver(inBuf),
+                  !Self.isNeighborContaminatedEdgeCrop(inBuf),
+                  !OverflowChevronVisualMatcher.isOverflowChevronBuffer(inBuf, references: overflowRefs) else {
                 return nil
             }
+            let hash = Self.pixelHash(of: inBuf)
             let colorfulRatio = Double(colorfulForegroundCount) / Double(foregroundCount)
-            return (cgImage, colorfulRatio < 0.06 || colorfulForegroundCount < 18, hadTransparentBackdrop)
+            return (cgImage, colorfulRatio < 0.06 || colorfulForegroundCount < 18, hadTransparentBackdrop, hash)
         }
     }
 
@@ -2812,9 +3059,9 @@ final class MenuBarCatalogService {
             }
         }
         for bid in ["com.apple.MenuBarAgent", "com.apple.controlcenter"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+            for pid in RunningAppCache.pids(forBundleIDs: [bid]) {
                 let axScan = readAXExtrasMenuBar(
-                    for: app.processIdentifier,
+                    for: pid,
                     isMenuBarAgent: (bid == "com.apple.MenuBarAgent")
                 )
                 if let ov = axScan.overflowButtonElement {
@@ -2838,7 +3085,11 @@ final class MenuBarCatalogService {
     ) {
         let appAX = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appAX, 0.15)
-        let res = Self.readAXExtrasMenuBarStatic(appAX: appAX, isMenuBarAgent: isMenuBarAgent)
+        let res = Self.readAXExtrasMenuBarStatic(
+            appAX: appAX,
+            isMenuBarAgent: isMenuBarAgent,
+            screenQuartzFrames: ScreenMenuBarBounds.allQuartzFrames()
+        )
         return (
             children: res.children.map {
                 AXMenuBarChild(
@@ -2858,9 +3109,79 @@ final class MenuBarCatalogService {
         )
     }
 
+    private nonisolated static let leafBatchAttributes = SendableCFArray(
+        array: [
+            kAXRoleAttribute as CFString,
+            kAXSubroleAttribute as CFString,
+            kAXIdentifierAttribute as CFString,
+            kAXPositionAttribute as CFString,
+            kAXSizeAttribute as CFString,
+            kAXTitleAttribute as CFString,
+            kAXDescriptionAttribute as CFString,
+            kAXValueAttribute as CFString
+        ] as CFArray
+    )
+
+    private nonisolated static let clockTimeDigitsRegex = try? NSRegularExpression(pattern: #"\d{1,2}:\d{2}"#)
+
+    nonisolated private static func readBatchedAXLeafAttributesStatic(_ element: AXUIElement) -> BatchedAXLeafAttributes {
+        var valuesRef: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element,
+            leafBatchAttributes.array,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        )
+        guard status == .success,
+              let values = valuesRef,
+              CFArrayGetCount(values) >= 8 else {
+            return BatchedAXLeafAttributes(
+                role: copyStringAttributeStatic(element, attribute: kAXRoleAttribute as CFString) ?? "",
+                subrole: copyStringAttributeStatic(element, attribute: kAXSubroleAttribute as CFString) ?? "",
+                identifier: copyStringAttributeStatic(element, attribute: kAXIdentifierAttribute as CFString) ?? "",
+                origin: copyPointAttributeStatic(element, attribute: kAXPositionAttribute as CFString),
+                size: copySizeAttributeStatic(element, attribute: kAXSizeAttribute as CFString),
+                title: copyStringAttributeStatic(element, attribute: kAXTitleAttribute as CFString) ?? "",
+                description: copyStringAttributeStatic(element, attribute: kAXDescriptionAttribute as CFString) ?? "",
+                value: copyStringAttributeStatic(element, attribute: kAXValueAttribute as CFString) ?? ""
+            )
+        }
+        func rawObject(at index: Int) -> CFTypeRef? {
+            guard let ptr = CFArrayGetValueAtIndex(values, index) else { return nil }
+            let raw = Unmanaged<CFTypeRef>.fromOpaque(ptr).takeUnretainedValue()
+            if CFGetTypeID(raw) == CFNullGetTypeID() { return nil }
+            return raw
+        }
+        func stringValue(at index: Int) -> String {
+            guard let raw = rawObject(at: index), CFGetTypeID(raw) == CFStringGetTypeID() else { return "" }
+            return unsafeDowncast(raw, to: CFString.self) as String
+        }
+        let origin: CGPoint? = {
+            guard let raw = rawObject(at: 3), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            var pt = CGPoint.zero
+            return AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cgPoint, &pt) ? pt : nil
+        }()
+        let size: CGSize? = {
+            guard let raw = rawObject(at: 4), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            var sz = CGSize.zero
+            return AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cgSize, &sz) ? sz : nil
+        }()
+        return BatchedAXLeafAttributes(
+            role: stringValue(at: 0),
+            subrole: stringValue(at: 1),
+            identifier: stringValue(at: 2),
+            origin: origin,
+            size: size,
+            title: stringValue(at: 5),
+            description: stringValue(at: 6),
+            value: stringValue(at: 7)
+        )
+    }
+
     nonisolated fileprivate static func readAXExtrasMenuBarStatic(
         appAX: AXUIElement,
-        isMenuBarAgent: Bool = false
+        isMenuBarAgent: Bool = false,
+        screenQuartzFrames: [CGRect] = []
     ) -> AXExtrasScanResult {
         var collected: [AXMenuBarChildSendable] = []
         var overflowFrames: [CGRect] = []
@@ -2879,6 +3200,7 @@ final class MenuBarCatalogService {
                 from: extrasElement,
                 depth: 0,
                 isMenuBarAgent: isMenuBarAgent,
+                screenQuartzFrames: screenQuartzFrames,
                 output: &collected,
                 sawExpandedLiveActivity: &liveActivityIsExpanded
             )
@@ -2924,18 +3246,16 @@ final class MenuBarCatalogService {
         }
         let ovEl = unsafeDowncast(ovRaw, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(ovEl, 0.12)
-        guard let origin = copyPointAttributeStatic(ovEl, attribute: kAXPositionAttribute as CFString),
-              let size = copySizeAttributeStatic(ovEl, attribute: kAXSizeAttribute as CFString),
+        let attrs = readBatchedAXLeafAttributesStatic(ovEl)
+        guard let origin = attrs.origin,
+              let size = attrs.size,
               size.width > 0, size.height > 0 else {
             return nil
         }
-        let ovID = copyStringAttributeStatic(ovEl, attribute: kAXIdentifierAttribute as CFString) ?? ""
-        let ovTitle = copyStringAttributeStatic(ovEl, attribute: kAXTitleAttribute as CFString) ?? ""
-        let ovDesc = copyStringAttributeStatic(ovEl, attribute: kAXDescriptionAttribute as CFString) ?? ""
         let isExpanded = MenuBarOverflowDetector.isExpandedOverflowIndicatorMetadata(
-            identifier: ovID,
-            title: ovTitle,
-            description: ovDesc
+            identifier: attrs.identifier,
+            title: attrs.title,
+            description: attrs.description
         )
         return (ovEl, CGRect(origin: origin, size: size), isExpanded)
     }
@@ -2944,6 +3264,7 @@ final class MenuBarCatalogService {
         from container: AXUIElement,
         depth: Int,
         isMenuBarAgent: Bool = false,
+        screenQuartzFrames: [CGRect] = [],
         output: inout [AXMenuBarChildSendable],
         sawExpandedLiveActivity: inout Bool
     ) {
@@ -2961,34 +3282,31 @@ final class MenuBarCatalogService {
 
         for child in children {
             AXUIElementSetMessagingTimeout(child, 0.15)
-            let role = copyStringAttributeStatic(child, attribute: kAXRoleAttribute as CFString) ?? ""
-            let subrole = copyStringAttributeStatic(child, attribute: kAXSubroleAttribute as CFString) ?? ""
-            let identifier = copyStringAttributeStatic(child, attribute: kAXIdentifierAttribute as CFString) ?? ""
-            let origin = copyPointAttributeStatic(child, attribute: kAXPositionAttribute as CFString) ?? .zero
-            let size = copySizeAttributeStatic(child, attribute: kAXSizeAttribute as CFString) ?? .zero
-            let frame = CGRect(origin: origin, size: size)
+            let attrs = readBatchedAXLeafAttributesStatic(child)
+            let frame = CGRect(origin: attrs.origin ?? .zero, size: attrs.size ?? .zero)
 
             if isMenuBarAgent
                 && MenuBarLiveActivityClassifier.isExpandedLiveActivityOrPopover(
-                    role: role,
-                    subrole: subrole,
-                    identifier: identifier,
-                    frame: frame
+                    role: attrs.role,
+                    subrole: attrs.subrole,
+                    identifier: attrs.identifier,
+                    frame: frame,
+                    screenQuartzFrames: screenQuartzFrames
                 ) {
                 sawExpandedLiveActivity = true
                 continue
             }
 
-            if containerRoles.contains(role) {
-                if isMenuBarAgent && MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: subrole, identifier: identifier) {
+            if containerRoles.contains(attrs.role) {
+                if isMenuBarAgent && MenuBarLiveActivityClassifier.isLiveActivityMetadata(subrole: attrs.subrole, identifier: attrs.identifier) {
                     output.append(
                         AXMenuBarChildSendable(
                             elementBox: AXElementBox(element: child),
-                            title: copyStringAttributeStatic(child, attribute: kAXTitleAttribute as CFString) ?? "",
-                            description: copyStringAttributeStatic(child, attribute: kAXDescriptionAttribute as CFString) ?? "",
-                            value: copyStringAttributeStatic(child, attribute: kAXValueAttribute as CFString) ?? "",
-                            identifier: identifier,
-                            subrole: subrole,
+                            title: attrs.title,
+                            description: attrs.description,
+                            value: attrs.value,
+                            identifier: attrs.identifier,
+                            subrole: attrs.subrole,
                             frame: frame
                         )
                     )
@@ -2998,35 +3316,34 @@ final class MenuBarCatalogService {
                     from: child,
                     depth: depth + 1,
                     isMenuBarAgent: isMenuBarAgent,
+                    screenQuartzFrames: screenQuartzFrames,
                     output: &output,
                     sawExpandedLiveActivity: &sawExpandedLiveActivity
                 )
                 continue
             }
 
-            let title = copyStringAttributeStatic(child, attribute: kAXTitleAttribute as CFString) ?? ""
-            let desc = copyStringAttributeStatic(child, attribute: kAXDescriptionAttribute as CFString) ?? ""
             if isMenuBarAgent
                 && MenuBarLiveActivityClassifier.shouldSkipMenuBarAgentLeaf(
-                    role: role,
-                    subrole: subrole,
-                    identifier: identifier,
-                    title: title,
-                    description: desc,
-                    frame: frame
+                    role: attrs.role,
+                    subrole: attrs.subrole,
+                    identifier: attrs.identifier,
+                    title: attrs.title,
+                    description: attrs.description,
+                    frame: frame,
+                    screenQuartzFrames: screenQuartzFrames
                 ) {
                 continue
             }
 
-            let val = copyStringAttributeStatic(child, attribute: kAXValueAttribute as CFString) ?? ""
             output.append(
                 AXMenuBarChildSendable(
                     elementBox: AXElementBox(element: child),
-                    title: title,
-                    description: desc,
-                    value: val,
-                    identifier: identifier,
-                    subrole: subrole,
+                    title: attrs.title,
+                    description: attrs.description,
+                    value: attrs.value,
+                    identifier: attrs.identifier,
+                    subrole: attrs.subrole,
                     frame: frame
                 )
             )
@@ -3194,9 +3511,11 @@ final class MenuBarCatalogService {
         }
         // Prevent Control Center's live Clock string (e.g. "22:21") from creating a new key every minute.
         if bundleID == "com.apple.controlcenter" {
-            let hasColonDigits = rawTitle.range(of: #"\d{1,2}:\d{2}"#, options: .regularExpression) != nil
-            if hasColonDigits {
-                return "ControlCenter.Clock"
+            if let regex = Self.clockTimeDigitsRegex {
+                let range = NSRange(rawTitle.startIndex..<rawTitle.endIndex, in: rawTitle)
+                if regex.firstMatch(in: rawTitle, options: [], range: range) != nil {
+                    return "ControlCenter.Clock"
+                }
             }
         }
         return ""
@@ -3248,6 +3567,8 @@ final class MenuBarCatalogService {
         // Bartender 7 fallback (`FUN_10000b810`): detect Focus status window directly via CGWindowList
         // (layer 101 / 25 owned by "Focus" or named "FocusMode") even when AX misses it on macOS 27.
         if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            let screens = NSScreen.screens
+            let primaryH = screens.first?.frame.height ?? 0
             for win in windows {
                 let layer = (win[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
                 guard layer == 101 || layer == 25 else { continue }
@@ -3263,8 +3584,11 @@ final class MenuBarCatalogService {
                       bounds.width <= 300,
                       bounds.height > 4,
                       bounds.height <= 48,
-                      bounds.minY <= 44,
-                      ScreenMenuBarBounds.isOnscreen(bounds) else {
+                      let matchedScreen = ScreenMenuBarBounds.quartzScreen(for: bounds, in: screens) else {
+                    continue
+                }
+                let screenMinY = ScreenMenuBarBounds.quartzFrame(of: matchedScreen, primaryHeight: primaryH).minY
+                guard bounds.minY >= screenMinY - 8.0, bounds.minY <= screenMinY + 48.0 else {
                     continue
                 }
                 return SystemFocusAXState(
@@ -3441,7 +3765,6 @@ final class MenuBarCatalogService {
             guard cropRect.width >= 4,
                   cropRect.height >= 4,
                   let slice = stripImage.cropping(to: cropRect),
-                  !Self.isCGImageEffectivelyBlank(slice),
                   let processed = Self.processMenuBarGlyphCGImage(
                       from: slice,
                       stripOpaqueMenuBarBackdrop: true,
@@ -3463,12 +3786,11 @@ final class MenuBarCatalogService {
     }
 
     nonisolated static func isSystemFocusBannerVisible() -> Bool {
-        var agentPIDs = Set<Int32>()
-        for bid in ["com.apple.MenuBarAgent", "com.apple.controlcenter", "com.apple.notificationcenterui"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
-                agentPIDs.insert(app.processIdentifier)
-            }
-        }
+        let agentPIDs = RunningAppCache.pids(forBundleIDs: [
+            "com.apple.MenuBarAgent",
+            "com.apple.controlcenter",
+            "com.apple.notificationcenterui"
+        ])
         guard !agentPIDs.isEmpty,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
@@ -3491,8 +3813,12 @@ final class MenuBarCatalogService {
                   bounds.width <= 460,
                   bounds.height >= 80,
                   bounds.height <= 220,
-                  bounds.minY <= 120,
-                  displayFrames.contains(where: { bounds.midX >= $0.midX && bounds.midX <= $0.maxX }) else {
+                  displayFrames.contains(where: {
+                      bounds.midX >= $0.midX
+                          && bounds.midX <= $0.maxX
+                          && bounds.minY >= $0.minY - 12.0
+                          && bounds.minY <= $0.minY + 120.0
+                  }) else {
                 continue
             }
             return true
@@ -3512,7 +3838,7 @@ final class MenuBarCatalogService {
     }
 
     private func isSystemBundle(_ bundleID: String) -> Bool {
-        AppCompatibilityRegistry.additionalProtectedSystemBundleIDs.contains(bundleID)
+        AppCompatibilityRegistry.isSystemMenuBarBundle(bundleID)
     }
 
     private func isItemMovable(bundleID: String, rawTitle: String, axIdentifier: String) -> Bool {

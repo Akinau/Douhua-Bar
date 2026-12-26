@@ -36,6 +36,78 @@ public enum AppCompatibilityRegistry {
         return additionalProtectedSystemBundleIDsLower.contains(lower)
     }
 
+    private static let nonSystemAppleDesktopHostBundleIDsLower: Set<String> = [
+        "com.apple.terminal",
+        "com.apple.dt.xcode",
+        "com.apple.safari",
+        "com.apple.music",
+        "com.apple.tv",
+        "com.apple.podcasts",
+        "com.apple.mail",
+        "com.apple.notes",
+        "com.apple.reminders",
+        "com.apple.ical",
+        "com.apple.preview",
+        "com.apple.textedit",
+        "com.apple.activitymonitor",
+        "com.apple.console",
+        "com.apple.calculator",
+        "com.apple.photos",
+        "com.apple.maps",
+        "com.apple.freeform",
+        "com.apple.iwork.keynote",
+        "com.apple.iwork.pages",
+        "com.apple.iwork.numbers",
+        "com.apple.facetime",
+        "com.apple.mobilesms",
+        "com.apple.ichat"
+    ]
+
+    private static let additionalSystemMenuBarAgentBundleIDsLower: Set<String> = [
+        "com.apple.bluetoothuiserver",
+        "com.apple.nowplaying",
+        "com.apple.nowplayingui",
+        "com.apple.audiomidi.menubar",
+        "com.apple.accessibility.axvisualsupportagent",
+        "com.apple.axvisualsupportagent",
+        "com.apple.tccd",
+        "com.apple.tmhelperagent",
+        "com.apple.backupd-helper",
+        "com.apple.scriptmenuapp",
+        "com.apple.classicmenubarextra",
+        "com.apple.keychain-menu-extra",
+        "com.apple.chinesetextconverterservice",
+        "com.apple.pressandhold",
+        "com.apple.universalaccesscontrol",
+        "com.apple.voiceover",
+        "com.apple.switchcontrol",
+        "com.apple.dwellcontrol"
+    ]
+
+    /// Case-insensitive check identifying macOS system menu bar extras and status agents
+    /// while excluding Apple desktop/pro apps (Terminal, Xcode, Safari, Final Cut, Logic, QuickTime, etc.).
+    public static func isSystemMenuBarBundle(_ bundleID: String) -> Bool {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if additionalProtectedSystemBundleIDsLower.contains(lower)
+            || additionalSystemMenuBarAgentBundleIDsLower.contains(lower) {
+            return true
+        }
+        guard lower.hasPrefix("com.apple."),
+              !nonSystemAppleDesktopHostBundleIDsLower.contains(lower) else {
+            return false
+        }
+        return lower.hasSuffix("uiserver")
+            || lower.hasSuffix("uiagent")
+            || lower.hasSuffix("menuagent")
+            || lower.hasSuffix("menubarextra")
+            || lower.hasSuffix(".menu")
+            || lower.hasSuffix(".menuextra")
+            || lower.contains(".menuextra.")
+            || lower.contains(".controlcenter.")
+            || lower.contains(".systemuiserver.")
+    }
+
     /// Apps that fail to materialize reliably under `MBAssessmentModeConfiguration` allowlist swaps
     /// (for example Qt/custom status apps with null bundle paths like `Macs Fan Control` or `Setapp`)
     /// and therefore require briefly suspending the assessment assertion to reveal cleanly.

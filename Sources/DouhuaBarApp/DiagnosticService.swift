@@ -307,7 +307,7 @@ enum DiagnosticService {
             )
         }
         let sanitizedSettings = DiagnosticPrivacyRedactor.sanitizedSettings(
-            appState.settings,
+            appState.settingsSnapshotForPersistence(),
             includeRawMenuTitles: includeRawMenuTitles
         )
         let trackedSummary = appState.hasControlCenterPlistAccess
@@ -339,175 +339,186 @@ enum DiagnosticService {
         return exportsDir.appendingPathComponent("DouhuaBar-Diagnostics-\(formatter.string(from: Date())).zip", isDirectory: false)
     }
 
+    private static let exportQueue = DispatchQueue(label: "com.douhuabar.diagnostics.export", qos: .userInitiated)
+
     static func writeAndZip(
         payload: DiagnosticSnapshotPayload,
         destinationZipURL: URL
     ) async throws -> URL {
-        let traceEvents = DiagnosticRecorder.shared.exportEventsSnapshot(maxCount: 5000)
+        let rawTraceEvents = DiagnosticRecorder.shared.exportEventsSnapshot(maxCount: 5000)
+        let traceEvents = rawTraceEvents.map {
+            DiagnosticPrivacyRedactor.sanitizedTraceEvent($0, includeRawMenuTitles: payload.includeRawMenuTitles)
+        }
 
-        return try await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let stagingRoot = fm.temporaryDirectory
-                .appendingPathComponent("douhuabar-diag-\(UUID().uuidString)", isDirectory: true)
-            let bundleDir = stagingRoot.appendingPathComponent(payload.bundleFolderName, isDirectory: true)
-            let persistenceDir = bundleDir.appendingPathComponent("persistence", isDirectory: true)
+        return try await withCheckedThrowingContinuation { continuation in
+            exportQueue.async {
+                do {
+                    let fm = FileManager.default
+                    let stagingRoot = fm.temporaryDirectory
+                        .appendingPathComponent("douhuabar-diag-\(UUID().uuidString)", isDirectory: true)
+                    let bundleDir = stagingRoot.appendingPathComponent(payload.bundleFolderName, isDirectory: true)
+                    let persistenceDir = bundleDir.appendingPathComponent("persistence", isDirectory: true)
 
-            defer {
-                try? fm.removeItem(at: stagingRoot)
-            }
+                    defer {
+                        try? fm.removeItem(at: stagingRoot)
+                    }
 
-            try fm.createDirectory(at: persistenceDir, withIntermediateDirectories: true)
+                    try fm.createDirectory(at: persistenceDir, withIntermediateDirectories: true)
 
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
-            func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
-                let data = try encoder.encode(value)
-                try data.write(to: url, options: .atomic)
-            }
+                    func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+                        let data = try encoder.encode(value)
+                        try data.write(to: url, options: .atomic)
+                    }
 
-            try writeJSON(payload.deviceEnv, to: bundleDir.appendingPathComponent("device-and-environment.json"))
-            try writeJSON(payload.runtimeState, to: bundleDir.appendingPathComponent("runtime-state.json"))
-            try writeJSON(payload.catalogItems, to: bundleDir.appendingPathComponent("catalog-items.json"))
+                    try writeJSON(payload.deviceEnv, to: bundleDir.appendingPathComponent("device-and-environment.json"))
+                    try writeJSON(payload.runtimeState, to: bundleDir.appendingPathComponent("runtime-state.json"))
+                    try writeJSON(payload.catalogItems, to: bundleDir.appendingPathComponent("catalog-items.json"))
 
-            struct RawWindowEnvelope: Codable {
-                let cgsMenuBarWindowIDCount: Int?
-                let windowCount: Int
-                let windows: [DiagnosticRawMenuBarWindow]
-            }
-            try writeJSON(
-                RawWindowEnvelope(
-                    cgsMenuBarWindowIDCount: payload.cgsMenuBarWindowIDCount,
-                    windowCount: payload.rawWindows.count,
-                    windows: payload.rawWindows
-                ),
-                to: bundleDir.appendingPathComponent("raw-menubar-windows.json")
-            )
+                    struct RawWindowEnvelope: Codable {
+                        let cgsMenuBarWindowIDCount: Int?
+                        let windowCount: Int
+                        let windows: [DiagnosticRawMenuBarWindow]
+                    }
+                    try writeJSON(
+                        RawWindowEnvelope(
+                            cgsMenuBarWindowIDCount: payload.cgsMenuBarWindowIDCount,
+                            windowCount: payload.rawWindows.count,
+                            windows: payload.rawWindows
+                        ),
+                        to: bundleDir.appendingPathComponent("raw-menubar-windows.json")
+                    )
 
-            struct RawAXEnvelope: Codable {
-                let note: String
-                let processCount: Int
-                let processes: [DiagnosticAXProcessExtras]
-            }
-            try writeJSON(
-                RawAXEnvelope(
-                    note: payload.axExtrasNote,
-                    processCount: payload.rawAXExtras.count,
-                    processes: payload.rawAXExtras
-                ),
-                to: bundleDir.appendingPathComponent("raw-ax-menubar-extras.json")
-            )
+                    struct RawAXEnvelope: Codable {
+                        let note: String
+                        let processCount: Int
+                        let processes: [DiagnosticAXProcessExtras]
+                    }
+                    try writeJSON(
+                        RawAXEnvelope(
+                            note: payload.axExtrasNote,
+                            processCount: payload.rawAXExtras.count,
+                            processes: payload.rawAXExtras
+                        ),
+                        to: bundleDir.appendingPathComponent("raw-ax-menubar-extras.json")
+                    )
 
-            try writeJSON(payload.runningApps, to: bundleDir.appendingPathComponent("running-menubar-apps.json"))
+                    try writeJSON(payload.runningApps, to: bundleDir.appendingPathComponent("running-menubar-apps.json"))
 
-            // Trace JSONL & formatted human-readable trace.log
-            let compactEncoder = JSONEncoder()
-            compactEncoder.outputFormatting = [.sortedKeys]
-            var jsonlLines: [String] = []
-            jsonlLines.reserveCapacity(traceEvents.count)
-            var formattedLines: [String] = []
-            formattedLines.reserveCapacity(traceEvents.count)
-            for event in traceEvents {
-                if let data = try? compactEncoder.encode(event),
-                   let str = String(data: data, encoding: .utf8) {
-                    jsonlLines.append(str)
+                    // Trace JSONL & formatted human-readable trace.log
+                    let compactEncoder = JSONEncoder()
+                    compactEncoder.outputFormatting = [.sortedKeys]
+                    var jsonlLines: [String] = []
+                    jsonlLines.reserveCapacity(traceEvents.count)
+                    var formattedLines: [String] = []
+                    formattedLines.reserveCapacity(traceEvents.count)
+                    for event in traceEvents {
+                        if let data = try? compactEncoder.encode(event),
+                           let str = String(data: data, encoding: .utf8) {
+                            jsonlLines.append(str)
+                        }
+                        formattedLines.append(event.formattedLine())
+                    }
+                    let jsonlContent = jsonlLines.joined(separator: "\n") + (jsonlLines.isEmpty ? "" : "\n")
+                    try jsonlContent.write(
+                        to: bundleDir.appendingPathComponent("trace-events.jsonl"),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+                    let formattedContent = formattedLines.isEmpty
+                        ? "(No trace events recorded yet. Toggle diagnostic capture ON before reproducing the issue.)\n"
+                        : formattedLines.joined(separator: "\n") + "\n"
+                    try formattedContent.write(
+                        to: bundleDir.appendingPathComponent("trace.log"),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+
+                    // Persistence artifacts (redacted, read-only)
+                    try writeJSON(
+                        payload.sanitizedSettings,
+                        to: persistenceDir.appendingPathComponent("config.sanitized.json")
+                    )
+                    copyRedactedTextIfExists(
+                        from: payload.appSupportDirectoryURL.appendingPathComponent("compatibilityVisibilityJournal.json"),
+                        to: persistenceDir.appendingPathComponent("compatibilityVisibilityJournal.json")
+                    )
+                    copyRedactedTopologyIfExists(
+                        from: payload.appSupportDirectoryURL.appendingPathComponent("knownItemsTopology.v1.json"),
+                        to: persistenceDir.appendingPathComponent("knownItemsTopology.v1.json"),
+                        includeRawMenuTitles: payload.includeRawMenuTitles
+                    )
+                    let iconCacheDir = payload.appSupportDirectoryURL.appendingPathComponent("IconCache", isDirectory: true)
+                    let v11Index = iconCacheDir.appendingPathComponent("index.v11.json")
+                    let v10Index = iconCacheDir.appendingPathComponent("index.v10.json")
+                    let chosenIndex = fm.fileExists(atPath: v11Index.path) ? v11Index : v10Index
+                    copyRedactedIconCacheIndexIfExists(
+                        from: chosenIndex,
+                        to: persistenceDir.appendingPathComponent("icon-cache-index.json"),
+                        includeRawMenuTitles: payload.includeRawMenuTitles
+                    )
+                    if let trackedSummary = payload.trackedAppsSummary {
+                        try writeJSON(
+                            trackedSummary,
+                            to: persistenceDir.appendingPathComponent("controlcenter-tracked-summary.json")
+                        )
+                    }
+
+                    // Recent macOS Unified Logs (bounded timeout + 1.5 MB tail cap, redacted)
+                    let unifiedLogText = collectUnifiedLogs(timeoutSeconds: 4.0, maxBytes: 1_500_000)
+                    try unifiedLogText.write(
+                        to: bundleDir.appendingPathComponent("system-unified-log.txt"),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+
+                    // Human-readable summary report
+                    let summary = buildSummaryMarkdown(payload: payload, traceEvents: traceEvents)
+                    try summary.write(
+                        to: bundleDir.appendingPathComponent("summary.md"),
+                        atomically: true,
+                        encoding: .utf8
+                    )
+
+                    // Package with ditto
+                    let destDir = destinationZipURL.deletingLastPathComponent()
+                    try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    var isDirectory: ObjCBool = false
+                    if fm.fileExists(atPath: destinationZipURL.path, isDirectory: &isDirectory) {
+                        guard !isDirectory.boolValue, destinationZipURL.pathExtension.lowercased() == "zip" else {
+                            throw CocoaError(.fileWriteInvalidFileName)
+                        }
+                        try fm.removeItem(at: destinationZipURL)
+                    }
+
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                    proc.arguments = [
+                        "-c", "-k", "--sequesterRsrc", "--keepParent",
+                        bundleDir.path,
+                        destinationZipURL.path
+                    ]
+                    let errPipe = Pipe()
+                    proc.standardError = errPipe
+                    try proc.run()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    guard proc.terminationStatus == 0 else {
+                        let errText = String(data: errData, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        throw DiagnosticExportError.dittoFailed(proc.terminationStatus, DiagnosticPrivacyRedactor.redactPaths(in: errText))
+                    }
+                    guard fm.fileExists(atPath: destinationZipURL.path) else {
+                        throw DiagnosticExportError.zipMissing
+                    }
+                    continuation.resume(returning: destinationZipURL)
+                } catch {
+                    continuation.resume(throwing: error)
                 }
-                formattedLines.append(event.formattedLine())
             }
-            let jsonlContent = jsonlLines.joined(separator: "\n") + (jsonlLines.isEmpty ? "" : "\n")
-            try jsonlContent.write(
-                to: bundleDir.appendingPathComponent("trace-events.jsonl"),
-                atomically: true,
-                encoding: .utf8
-            )
-            let formattedContent = formattedLines.isEmpty
-                ? "(No trace events recorded yet. Toggle diagnostic capture ON before reproducing the issue.)\n"
-                : formattedLines.joined(separator: "\n") + "\n"
-            try formattedContent.write(
-                to: bundleDir.appendingPathComponent("trace.log"),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            // Persistence artifacts (redacted, read-only)
-            try writeJSON(
-                payload.sanitizedSettings,
-                to: persistenceDir.appendingPathComponent("config.sanitized.json")
-            )
-            copyRedactedTextIfExists(
-                from: payload.appSupportDirectoryURL.appendingPathComponent("compatibilityVisibilityJournal.json"),
-                to: persistenceDir.appendingPathComponent("compatibilityVisibilityJournal.json")
-            )
-            copyRedactedTopologyIfExists(
-                from: payload.appSupportDirectoryURL.appendingPathComponent("knownItemsTopology.v1.json"),
-                to: persistenceDir.appendingPathComponent("knownItemsTopology.v1.json"),
-                includeRawMenuTitles: payload.includeRawMenuTitles
-            )
-            let iconCacheDir = payload.appSupportDirectoryURL.appendingPathComponent("IconCache", isDirectory: true)
-            let v11Index = iconCacheDir.appendingPathComponent("index.v11.json")
-            let v10Index = iconCacheDir.appendingPathComponent("index.v10.json")
-            let chosenIndex = fm.fileExists(atPath: v11Index.path) ? v11Index : v10Index
-            copyRedactedIconCacheIndexIfExists(
-                from: chosenIndex,
-                to: persistenceDir.appendingPathComponent("icon-cache-index.json"),
-                includeRawMenuTitles: payload.includeRawMenuTitles
-            )
-            if let trackedSummary = payload.trackedAppsSummary {
-                try writeJSON(
-                    trackedSummary,
-                    to: persistenceDir.appendingPathComponent("controlcenter-tracked-summary.json")
-                )
-            }
-
-            // Recent macOS Unified Logs (bounded timeout + 1.5 MB tail cap, redacted)
-            let unifiedLogText = collectUnifiedLogs(timeoutSeconds: 4.0, maxBytes: 1_500_000)
-            try unifiedLogText.write(
-                to: bundleDir.appendingPathComponent("system-unified-log.txt"),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            // Human-readable summary report
-            let summary = buildSummaryMarkdown(payload: payload, traceEvents: traceEvents)
-            try summary.write(
-                to: bundleDir.appendingPathComponent("summary.md"),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            // Package with ditto
-            let destDir = destinationZipURL.deletingLastPathComponent()
-            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-            var isDirectory: ObjCBool = false
-            if fm.fileExists(atPath: destinationZipURL.path, isDirectory: &isDirectory) {
-                guard !isDirectory.boolValue, destinationZipURL.pathExtension.lowercased() == "zip" else {
-                    throw CocoaError(.fileWriteInvalidFileName)
-                }
-                try fm.removeItem(at: destinationZipURL)
-            }
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            proc.arguments = [
-                "-c", "-k", "--sequesterRsrc", "--keepParent",
-                bundleDir.path,
-                destinationZipURL.path
-            ]
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            try proc.run()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else {
-                let errText = String(data: errData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                throw DiagnosticExportError.dittoFailed(proc.terminationStatus, DiagnosticPrivacyRedactor.redactPaths(in: errText))
-            }
-            guard fm.fileExists(atPath: destinationZipURL.path) else {
-                throw DiagnosticExportError.zipMissing
-            }
-            return destinationZipURL
-        }.value
+        }
     }
 
     // MARK: - Device & Display Collection

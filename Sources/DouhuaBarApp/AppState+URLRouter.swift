@@ -127,8 +127,11 @@ extension AppState {
                 requestExplicitQuit()
             }
         case "preset":
-            if let name = queryDict["name"],
-               let match = settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(name) }),
+            let trimmed = (queryDict["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let match = settings.profiles.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame })
+                ?? settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(trimmed) })
+            if let match,
                confirmURLAction("\(l10n.urlActionSwitchProfile): \(match.name)") {
                 switchProfile(to: match.id)
             }

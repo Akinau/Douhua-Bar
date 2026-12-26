@@ -16,7 +16,12 @@ if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
     export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 fi
 
-SWIFT_FLAGS=()
+SWIFT_FLAGS=(
+    -Xswiftc -file-prefix-map -Xswiftc "$ROOT_DIR=."
+    -Xswiftc -file-prefix-map -Xswiftc "$HOME=~"
+    -Xcc "-ffile-prefix-map=$ROOT_DIR=."
+    -Xcc "-ffile-prefix-map=$HOME=~"
+)
 if [[ "${BARFLOW_DISABLE_SANDBOX:-0}" == "1" || "${DOUHUABAR_DISABLE_SANDBOX:-0}" == "1" ]]; then
     SWIFT_FLAGS+=(--disable-sandbox)
 fi
@@ -49,29 +54,29 @@ cat > "$CONTENTS_DIR/SharedSupport/bin/douhua" << 'CLI_EOF'
 set -euo pipefail
 CFG="$HOME/Library/Application Support/DouhuaBar/config.v1.json"
 case "${1:-}" in
-  toggle) open "douhuabar://toggle" ;;
-  collapse) open "douhuabar://collapse" ;;
-  expand) open "douhuabar://expand" ;;
+  toggle) open -g "douhuabar://toggle" ;;
+  collapse) open -g "douhuabar://collapse" ;;
+  expand) open -g "douhuabar://expand" ;;
   focus)
     STATE="${2:-toggle}"
     case "$STATE" in
       on|off|toggle) ;;
       *) echo "Invalid focus state: $STATE (expected on|off|toggle)" >&2; exit 1 ;;
     esac
-    open "douhuabar://focus?state=$STATE"
+    open -g "douhuabar://focus?state=$STATE"
     ;;
   organize) open "douhuabar://organize" ;;
   command) open "douhuabar://command" ;;
   settings) open "douhuabar://settings" ;;
-  closewindows) open "douhuabar://closewindows" ;;
-  reset) open "douhuabar://reset" ;;
+  closewindows) open -g "douhuabar://closewindows" ;;
+  reset) open -g "douhuabar://reset" ;;
   diagnostics)
     ACTION="${2:-export}"
     case "$ACTION" in
       start|on|enable|stop|off|disable|clear|open|export) ;;
       *) echo "Invalid diagnostics action: $ACTION" >&2; exit 1 ;;
     esac
-    open "douhuabar://diagnostics?action=$ACTION"
+    open -g "douhuabar://diagnostics?action=$ACTION"
     ;;
   quit) open "douhuabar://quit" ;;
   preset)
@@ -90,7 +95,7 @@ case "${1:-}" in
       NAME="${1:-}"
     fi
     ENCODED_NAME="$(/usr/bin/osascript -l JavaScript -e 'function run(argv) { return encodeURIComponent(argv[0] || ""); }' "$NAME")"
-    open "douhuabar://preset?name=$ENCODED_NAME"
+    open -g "douhuabar://preset?name=$ENCODED_NAME"
     ;;
   notify)
     shift
@@ -105,6 +110,10 @@ function run(argv) {
       i++;
     }
   }
+  if (!params.id || !String(params.id).trim()) params.id = "cli." + Date.now();
+  if (!params.source || !String(params.source).trim()) params.source = "Agent";
+  if (!params.state || !String(params.state).trim()) params.state = "info";
+  if (!params.title || !String(params.title).trim()) params.title = "Task notification";
   var json = JSON.stringify(params);
   var pairs = [];
   var keys = Object.keys(params);
@@ -127,16 +136,44 @@ JXA_EOF
       ACTIVE_SOCK="$FALLBACK_SOCK"
     fi
     if [[ -n "$ACTIVE_SOCK" && -x /usr/bin/nc ]]; then
-      printf '%s' "$JSON_PAYLOAD" | /usr/bin/nc -w 1 -U "$ACTIVE_SOCK" >/dev/null 2>&1 && exit 0
+      printf '%s\n' "$JSON_PAYLOAD" | /usr/bin/nc -w 1 -U "$ACTIVE_SOCK" >/dev/null 2>&1 && exit 0
     fi
-    open "douhuabar://notify?$QUERY"
+    open -g "douhuabar://notify?$QUERY"
+    ;;
+  notify-dismiss)
+    shift
+    DISMISS_ID=""
+    if [[ $# -ge 2 && "${1:-}" == "--id" ]]; then
+      DISMISS_ID="$2"
+    elif [[ $# -ge 1 ]]; then
+      DISMISS_ID="$1"
+    fi
+    if [[ -z "$DISMISS_ID" ]]; then
+      echo "Usage: douhua notify-dismiss [--id] <id>" >&2
+      exit 1
+    fi
+    PARSED="$(/usr/bin/osascript -l JavaScript -e 'function run(argv) { var id = argv[0] || ""; return JSON.stringify({ dismiss: id }) + "\n" + encodeURIComponent(id); }' "$DISMISS_ID")"
+    JSON_PAYLOAD="$(printf '%s' "$PARSED" | /usr/bin/sed -n '1p')"
+    ENCODED_ID="$(printf '%s' "$PARSED" | /usr/bin/sed -n '2p')"
+    PRIMARY_SOCK="$HOME/Library/Application Support/DouhuaBar/douhua.sock"
+    FALLBACK_SOCK="/tmp/douhuabar-$(/usr/bin/id -u)/douhua.sock"
+    ACTIVE_SOCK=""
+    if [[ -S "$PRIMARY_SOCK" ]]; then
+      ACTIVE_SOCK="$PRIMARY_SOCK"
+    elif [[ -S "$FALLBACK_SOCK" ]]; then
+      ACTIVE_SOCK="$FALLBACK_SOCK"
+    fi
+    if [[ -n "$ACTIVE_SOCK" && -x /usr/bin/nc ]]; then
+      printf '%s\n' "$JSON_PAYLOAD" | /usr/bin/nc -w 1 -U "$ACTIVE_SOCK" >/dev/null 2>&1 && exit 0
+    fi
+    open -g "douhuabar://notify?dismiss=$ENCODED_ID"
     ;;
   export)
     [[ -f "$CFG" ]] || { echo "Config not found: $CFG" >&2; exit 1; }
     cat "$CFG"
     ;;
   *)
-    echo "Usage: douhua {toggle|collapse|expand|focus [on|off|toggle]|organize|command|settings|closewindows|reset|diagnostics [start|stop|clear|open|export]|quit|preset <name>|notify [--id ...] [--source ...] [--state ...] [--title ...]|export}"
+    echo "Usage: douhua {toggle|collapse|expand|focus [on|off|toggle]|organize|command|settings|closewindows|reset|diagnostics [start|stop|clear|open|export]|quit|preset <name>|notify [--id ...] [--source ...] [--state ...] [--title ...]|notify-dismiss <id>|export}"
     exit 1
     ;;
 esac
@@ -150,18 +187,24 @@ cat > "$RESOURCES_DIR/zh-Hans.lproj/InfoPlist.strings" << 'LPROJ_EOF'
 "CFBundleName" = "Douhua Bar";
 "NSAccessibilityUsageDescription" = "Douhua Bar 需要辅助功能权限以识别状态栏图标、通过键盘触发菜单并自动整理图标位置。";
 "NSScreenCaptureUsageDescription" = "可选权限：用于截取菜单栏图标的实时图像预览，以便在整理台和 Douhua 栏中直观呈现。";
+"NSLocationUsageDescription" = "可选权限：仅在您启用「连接指定 Wi-Fi」自动化触发器时，用于读取当前 Wi-Fi 名称（SSID）。";
+"NSLocationWhenInUseUsageDescription" = "可选权限：仅在您启用「连接指定 Wi-Fi」自动化触发器时，用于读取当前 Wi-Fi 名称（SSID）。";
 LPROJ_EOF
 cat > "$RESOURCES_DIR/ja.lproj/InfoPlist.strings" << 'LPROJ_EOF'
 "CFBundleDisplayName" = "Douhua Bar";
 "CFBundleName" = "Douhua Bar";
 "NSAccessibilityUsageDescription" = "Douhua Bar はメニューバー項目の識別、キーボード起動、およびアイコンの自動並べ替えのためにアクセシビリティ権限を必要とします。";
 "NSScreenCaptureUsageDescription" = "任意権限：メニューバーアイコンのリアルタイムプレビュー取得に使用されます。";
+"NSLocationUsageDescription" = "任意権限：「指定 Wi-Fi 接続」オートメーションを有効にした場合のみ、現在の Wi-Fi 名（SSID）を取得するために使用されます。";
+"NSLocationWhenInUseUsageDescription" = "任意権限：「指定 Wi-Fi 接続」オートメーションを有効にした場合のみ、現在の Wi-Fi 名（SSID）を取得するために使用されます。";
 LPROJ_EOF
 cat > "$RESOURCES_DIR/en.lproj/InfoPlist.strings" << 'LPROJ_EOF'
 "CFBundleDisplayName" = "Douhua Bar";
 "CFBundleName" = "Douhua Bar";
 "NSAccessibilityUsageDescription" = "Douhua Bar uses Accessibility to identify menu bar items, activate them via keyboard, and arrange items automatically.";
 "NSScreenCaptureUsageDescription" = "Optional: Captures live menu bar item previews for the Organizer and Douhua Bar.";
+"NSLocationUsageDescription" = "Optional: Used only when you enable a Wi-Fi SSID automation trigger to read the current Wi-Fi network name.";
+"NSLocationWhenInUseUsageDescription" = "Optional: Used only when you enable a Wi-Fi SSID automation trigger to read the current Wi-Fi network name.";
 LPROJ_EOF
 
 # Generate crisp macOS 27 Liquid Glass Douhua Bar AppIcon.icns directly via CoreGraphics + ICNS container
@@ -275,20 +318,16 @@ SWIFT_EOF
 # while avoiding personal Apple Development / local dev certificates.
 SIGN_IDENTITY="${DOUHUABAR_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     if [[ "${DOUHUABAR_PUBLIC_RELEASE:-0}" == "1" ]]; then
-        if printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
-            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-        else
-            SIGN_IDENTITY="-"
-        fi
+        # Strictly anonymous ad-hoc + Hardened Runtime for public releases unless explicitly overridden
+        SIGN_IDENTITY="-"
     else
+        IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
         if printf '%s\n' "$IDENTITIES" | grep -q '"Douhua Bar Local Dev"'; then
             SIGN_IDENTITY="Douhua Bar Local Dev"
-        elif printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
-            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-        elif printf '%s\n' "$IDENTITIES" | grep -q '"Apple Development:'; then
-            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+        else
+            SIGN_IDENTITY="-"
+            echo "ℹ Tip: No anonymous \"Douhua Bar Local Dev\" identity found; signing ad-hoc (TCC grants reset on rebuild)."
         fi
     fi
 fi

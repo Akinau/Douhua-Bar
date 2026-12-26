@@ -1,7 +1,8 @@
 import AppKit
-import SwiftUI
 import DouhuaBarCore
 
+/// Pure AppKit top-bar appearance overlay using pooled `NSGlassEffectContainerView` + `NSGlassEffectView`
+/// on macOS 26/27 (with `CALayer` fallback) and optional top-screen rounded corners — zero SwiftUI diffing.
 @MainActor
 final class MenuBarAppearanceOverlayController {
     private struct OverlayUpdateSignature: Equatable {
@@ -9,18 +10,23 @@ final class MenuBarAppearanceOverlayController {
         let perScreenRightMinX: [CGDirectDisplayID: Int]
         let perScreenLeftMaxX: [CGDirectDisplayID: Int]
         let screenFrames: [CGRect]
+        let visibleFrames: [CGRect]
     }
 
     private var panelsByDisplayID: [CGDirectDisplayID: NSPanel] = [:]
-    private var hostingViewsByDisplayID: [CGDirectDisplayID: NSHostingView<MenuBarOverlayStripView>] = [:]
+    private var overlayViewsByDisplayID: [CGDirectDisplayID: AppKitMenuBarOverlayView] = [:]
+    private var cornerPanelsByDisplayID: [CGDirectDisplayID: NSPanel] = [:]
+    private var cornerViewsByDisplayID: [CGDirectDisplayID: TopScreenCornerMaskView] = [:]
     private var lastSignature: OverlayUpdateSignature?
 
     func update(
         styling: MenuBarStylingConfig,
         visibleRightItemFrames: [CGRect],
-        leftAppMenuMaxX: Double?
+        leftAppMenuMaxX: Double?,
+        leftAppMenuDisplayID: CGDirectDisplayID? = nil
     ) {
-        guard styling.isEnabled, styling.style != .none else {
+        let needsOverlay = (styling.isEnabled && styling.style != .none) || styling.roundTopScreenCorners
+        guard needsOverlay else {
             hideAll()
             return
         }
@@ -31,11 +37,20 @@ final class MenuBarAppearanceOverlayController {
         var screenRightValues: [CGDirectDisplayID: Double] = [:]
         var screenLeftValues: [CGDirectDisplayID: Double] = [:]
 
+        let ownerScreenForLeftMenu: NSScreen? = {
+            if let leftAppMenuDisplayID,
+               let byID = activeScreens.first(where: { displayID(for: $0) == leftAppMenuDisplayID }) {
+                return byID
+            }
+            return leftAppMenuMaxX.flatMap { appMax in
+                activeScreens.first(where: { Double($0.frame.minX) <= appMax && appMax <= Double($0.frame.maxX) })
+            }
+        }()
+        let separateSpaces = NSScreen.screensHaveSeparateSpaces
         let relativeLeftWidth: Double? = {
-            guard let appMax = leftAppMenuMaxX,
-                  let ownerScreen = activeScreens.first(where: {
-                      Double($0.frame.minX) <= appMax && appMax <= Double($0.frame.maxX)
-                  }) else {
+            guard !separateSpaces,
+                  let appMax = leftAppMenuMaxX,
+                  let ownerScreen = ownerScreenForLeftMenu else {
                 return nil
             }
             return max(80.0, appMax - Double(ownerScreen.frame.minX))
@@ -51,7 +66,10 @@ final class MenuBarAppearanceOverlayController {
                 screenRightValues[id] = minX
                 perScreenRightMinX[id] = Int(minX.rounded())
             }
-            if let relWidth = relativeLeftWidth {
+            if screen === ownerScreenForLeftMenu, let appMax = leftAppMenuMaxX {
+                screenLeftValues[id] = appMax
+                perScreenLeftMaxX[id] = Int(appMax.rounded())
+            } else if let relWidth = relativeLeftWidth {
                 let mapped = min(Double(screen.frame.maxX) - 120.0, Double(screen.frame.minX) + relWidth)
                 screenLeftValues[id] = mapped
                 perScreenLeftMaxX[id] = Int(mapped.rounded())
@@ -62,21 +80,25 @@ final class MenuBarAppearanceOverlayController {
             styling: styling,
             perScreenRightMinX: perScreenRightMinX,
             perScreenLeftMaxX: perScreenLeftMaxX,
-            screenFrames: activeScreens.map(\.frame)
+            screenFrames: activeScreens.map(\.frame),
+            visibleFrames: activeScreens.map(\.visibleFrame)
         )
-        if lastSignature == signature, !panelsByDisplayID.isEmpty {
+        if lastSignature == signature,
+           (!panelsByDisplayID.isEmpty || !cornerPanelsByDisplayID.isEmpty) {
             return
         }
         lastSignature = signature
 
-        var activeIDs = Set<CGDirectDisplayID>()
+        let needsTintPanel = styling.isEnabled && styling.style != .none
+        var activeTintIDs = Set<CGDirectDisplayID>()
+        var activeCornerIDs = Set<CGDirectDisplayID>()
 
         for screen in activeScreens {
             guard let displayID = displayID(for: screen) else { continue }
-            activeIDs.insert(displayID)
 
-            let menuBarHeight = max(24.0, screen.frame.maxY - screen.visibleFrame.maxY)
-            guard menuBarHeight >= 20, menuBarHeight <= 60 else { continue }
+            let rawMenuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
+            guard rawMenuBarHeight >= 18.0, rawMenuBarHeight <= 60.0 else { continue }
+            let menuBarHeight = rawMenuBarHeight
 
             let barFrame = NSRect(
                 x: screen.frame.minX,
@@ -85,50 +107,85 @@ final class MenuBarAppearanceOverlayController {
                 height: menuBarHeight
             )
 
-            let panel = panelsByDisplayID[displayID] ?? makeOverlayPanel(frame: barFrame)
-            panelsByDisplayID[displayID] = panel
-            if panel.frame != barFrame {
-                panel.setFrame(barFrame, display: false)
-            }
-
-            let leftPillRect = computeLeftPill(
-                screen: screen,
-                barHeight: menuBarHeight,
-                leftAppMenuMaxX: screenLeftValues[displayID]
-            )
-            let rightPillRect = computeRightPill(
-                screen: screen,
-                barHeight: menuBarHeight,
-                visibleRightGroupMinX: screenRightValues[displayID]
-            )
-
-            let view = MenuBarOverlayStripView(
-                styling: styling,
-                barHeight: menuBarHeight,
-                barWidth: screen.frame.width,
-                leftPill: leftPillRect,
-                rightPill: rightPillRect
-            )
-            if let hosting = hostingViewsByDisplayID[displayID] {
-                hosting.rootView = view
-                if panel.contentView !== hosting {
-                    panel.contentView = hosting
+            if needsTintPanel {
+                activeTintIDs.insert(displayID)
+                let panel = panelsByDisplayID[displayID] ?? makeOverlayPanel(frame: barFrame)
+                panelsByDisplayID[displayID] = panel
+                if panel.frame != barFrame {
+                    panel.setFrame(barFrame, display: false)
                 }
-            } else {
-                let hosting = NSHostingView(rootView: view)
-                hosting.sizingOptions = []
-                hostingViewsByDisplayID[displayID] = hosting
-                panel.contentView = hosting
+
+                let leftPillRect = computeLeftPill(
+                    screen: screen,
+                    barHeight: menuBarHeight,
+                    leftAppMenuMaxX: screenLeftValues[displayID]
+                )
+                let rightPillRect = computeRightPill(
+                    screen: screen,
+                    barHeight: menuBarHeight,
+                    visibleRightGroupMinX: screenRightValues[displayID]
+                )
+
+                let overlayView: AppKitMenuBarOverlayView
+                if let existing = overlayViewsByDisplayID[displayID] {
+                    overlayView = existing
+                } else {
+                    let created = AppKitMenuBarOverlayView(frame: NSRect(origin: .zero, size: barFrame.size))
+                    overlayViewsByDisplayID[displayID] = created
+                    panel.contentView = created
+                    overlayView = created
+                }
+                overlayView.frame = NSRect(origin: .zero, size: barFrame.size)
+                overlayView.apply(
+                    styling: styling,
+                    barWidth: barFrame.width,
+                    barHeight: barFrame.height,
+                    leftPill: leftPillRect,
+                    rightPill: rightPillRect
+                )
+
+                if !panel.isVisible {
+                    panel.orderFrontRegardless()
+                }
             }
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
+
+            if styling.roundTopScreenCorners {
+                activeCornerIDs.insert(displayID)
+                let cornerPanel = cornerPanelsByDisplayID[displayID] ?? makeCornerOverlayPanel(frame: barFrame)
+                cornerPanelsByDisplayID[displayID] = cornerPanel
+                if cornerPanel.frame != barFrame {
+                    cornerPanel.setFrame(barFrame, display: false)
+                }
+                let cornerView: TopScreenCornerMaskView
+                if let existing = cornerViewsByDisplayID[displayID] {
+                    cornerView = existing
+                } else {
+                    let created = TopScreenCornerMaskView(frame: NSRect(origin: .zero, size: barFrame.size))
+                    cornerViewsByDisplayID[displayID] = created
+                    cornerPanel.contentView = created
+                    cornerView = created
+                }
+                cornerView.frame = NSRect(origin: .zero, size: barFrame.size)
+                cornerView.apply(
+                    barWidth: barFrame.width,
+                    barHeight: barFrame.height,
+                    radius: CGFloat(styling.screenCornerRadius)
+                )
+                if !cornerPanel.isVisible {
+                    cornerPanel.orderFrontRegardless()
+                }
             }
         }
 
-        for (id, panel) in panelsByDisplayID where !activeIDs.contains(id) {
+        for (id, panel) in panelsByDisplayID where !activeTintIDs.contains(id) {
             panel.orderOut(nil)
             panelsByDisplayID.removeValue(forKey: id)
-            hostingViewsByDisplayID.removeValue(forKey: id)
+            overlayViewsByDisplayID.removeValue(forKey: id)
+        }
+        for (id, panel) in cornerPanelsByDisplayID where !activeCornerIDs.contains(id) {
+            panel.orderOut(nil)
+            cornerPanelsByDisplayID.removeValue(forKey: id)
+            cornerViewsByDisplayID.removeValue(forKey: id)
         }
     }
 
@@ -137,7 +194,12 @@ final class MenuBarAppearanceOverlayController {
             panel.orderOut(nil)
         }
         panelsByDisplayID.removeAll()
-        hostingViewsByDisplayID.removeAll()
+        overlayViewsByDisplayID.removeAll()
+        for (_, panel) in cornerPanelsByDisplayID {
+            panel.orderOut(nil)
+        }
+        cornerPanelsByDisplayID.removeAll()
+        cornerViewsByDisplayID.removeAll()
         lastSignature = nil
     }
 
@@ -156,6 +218,30 @@ final class MenuBarAppearanceOverlayController {
         p.hidesOnDeactivate = false
         p.tabbingMode = .disallowed
         p.isRestorable = false
+        p.setAccessibilityElement(false)
+        p.setAccessibilityHidden(true)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        return p
+    }
+
+    private func makeCornerOverlayPanel(frame: NSRect) -> NSPanel {
+        let p = NSPanel(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        p.ignoresMouseEvents = true
+        p.hasShadow = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.sharingType = .none
+        p.hidesOnDeactivate = false
+        p.tabbingMode = .disallowed
+        p.isRestorable = false
+        p.setAccessibilityElement(false)
+        p.setAccessibilityHidden(true)
         p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         return p
     }
@@ -179,10 +265,8 @@ final class MenuBarAppearanceOverlayController {
         if let appMax = leftAppMenuMaxX,
            appMax > screen.frame.minX + 40,
            appMax < screen.frame.maxX {
-            // Generous +22pt buffer prevents clipping wide CJK/Japanese menu labels like "ヘルプ".
             localMaxX = min(maxAllowedWidth - 6, max(160, (appMax - screen.frame.minX) + 22))
         } else {
-            // Without AX measurement, safely cover the full left auxiliary menu region rather than clipping mid-menu.
             localMaxX = max(240, maxAllowedWidth - 8)
         }
         return CGRect(
@@ -219,54 +303,166 @@ final class MenuBarAppearanceOverlayController {
     }
 }
 
-private struct MenuBarOverlayStripView: View {
-    let styling: MenuBarStylingConfig
-    let barHeight: Double
-    let barWidth: Double
-    let leftPill: CGRect
-    let rightPill: CGRect
+@MainActor
+private final class AppKitMenuBarOverlayView: NSView {
+    override var isFlipped: Bool { true }
 
-    var body: some View {
-        let tint = Color.fromHex(styling.tintHex)
-        ZStack(alignment: .topLeading) {
-            Color.clear
-                .frame(width: barWidth, height: barHeight)
+    private var containerHostView: NSView?
+    private let leftPillView = PillSurfaceView()
+    private let rightPillView = PillSurfaceView()
+    private let fullPillView = PillSurfaceView()
 
-            switch styling.style {
-            case .none:
-                EmptyView()
-            case .fullBarTint:
-                pillShape(
-                    tint: tint,
-                    rect: CGRect(x: 6, y: 3, width: max(40, barWidth - 12), height: max(18, barHeight - 6))
-                )
-            case .separatePills:
-                Group {
-                    pillShape(tint: tint, rect: leftPill)
-                    pillShape(tint: tint, rect: rightPill)
-                }
-            }
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = .clear
+
+        let host: NSView
+        if #available(macOS 26.0, *) {
+            let glassContainer = NSGlassEffectContainerView(frame: bounds)
+            glassContainer.spacing = 12
+            host = glassContainer
+        } else {
+            host = NSView(frame: bounds)
         }
-        .frame(width: barWidth, height: barHeight, alignment: .topLeading)
+        host.autoresizingMask = [.width, .height]
+        addSubview(host)
+        containerHostView = host
+
+        for pill in [fullPillView, leftPillView, rightPillView] {
+            pill.isHidden = true
+            host.addSubview(pill)
+        }
     }
 
-    @ViewBuilder
-    private func pillShape(tint: Color, rect: CGRect) -> some View {
-        RoundedRectangle(cornerRadius: styling.cornerRadius, style: .continuous)
-            .fill(tint.opacity(styling.opacity))
-            .overlay(
-                RoundedRectangle(cornerRadius: styling.cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        styling.showBorderHighlight ? Color.white.opacity(0.24) : Color.clear,
-                        lineWidth: 0.75
-                    )
-            )
-            .douhuaGlass(
-                cornerRadius: styling.cornerRadius,
-                clear: true,
-                tint: tint.opacity(styling.opacity * 0.65)
-            )
-            .frame(width: rect.width, height: rect.height)
-            .offset(x: rect.minX, y: rect.minY)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func apply(
+        styling: MenuBarStylingConfig,
+        barWidth: CGFloat,
+        barHeight: CGFloat,
+        leftPill: CGRect,
+        rightPill: CGRect
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        containerHostView?.frame = bounds
+        let tintNSColor = NSColor.fromHex(styling.tintHex) ?? NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.23, alpha: 1.0)
+        let cornerRadius = CGFloat(styling.cornerRadius)
+
+        if !styling.isEnabled || styling.style == .none {
+            fullPillView.isHidden = true
+            leftPillView.isHidden = true
+            rightPillView.isHidden = true
+        } else if styling.style == .fullBarTint {
+            leftPillView.isHidden = true
+            rightPillView.isHidden = true
+            fullPillView.isHidden = false
+            fullPillView.frame = CGRect(x: 6, y: 3, width: max(40, barWidth - 12), height: max(18, barHeight - 6))
+            fullPillView.configure(tint: tintNSColor, opacity: styling.opacity, cornerRadius: cornerRadius, showBorder: styling.showBorderHighlight)
+        } else {
+            fullPillView.isHidden = true
+            leftPillView.isHidden = false
+            rightPillView.isHidden = false
+            leftPillView.frame = leftPill
+            rightPillView.frame = rightPill
+            leftPillView.configure(tint: tintNSColor, opacity: styling.opacity, cornerRadius: cornerRadius, showBorder: styling.showBorderHighlight)
+            rightPillView.configure(tint: tintNSColor, opacity: styling.opacity, cornerRadius: cornerRadius, showBorder: styling.showBorderHighlight)
+        }
+    }
+}
+
+@MainActor
+private final class TopScreenCornerMaskView: NSView {
+    override var isFlipped: Bool { true }
+
+    private let leftCornerMask = CAShapeLayer()
+    private let rightCornerMask = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = .clear
+        leftCornerMask.fillColor = NSColor.black.cgColor
+        rightCornerMask.fillColor = NSColor.black.cgColor
+        layer?.addSublayer(leftCornerMask)
+        layer?.addSublayer(rightCornerMask)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func apply(barWidth: CGFloat, barHeight: CGFloat, radius: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let r = min(radius, barHeight)
+        let leftPath = CGMutablePath()
+        leftPath.move(to: CGPoint(x: 0, y: 0))
+        leftPath.addLine(to: CGPoint(x: r, y: 0))
+        leftPath.addArc(center: CGPoint(x: r, y: r), radius: r, startAngle: -.pi / 2, endAngle: .pi, clockwise: true)
+        leftPath.closeSubpath()
+        leftCornerMask.path = leftPath
+
+        let rightPath = CGMutablePath()
+        rightPath.move(to: CGPoint(x: barWidth, y: 0))
+        rightPath.addLine(to: CGPoint(x: barWidth - r, y: 0))
+        rightPath.addArc(center: CGPoint(x: barWidth - r, y: r), radius: r, startAngle: -.pi / 2, endAngle: 0, clockwise: false)
+        rightPath.closeSubpath()
+        rightCornerMask.path = rightPath
+    }
+}
+
+@MainActor
+private final class PillSurfaceView: NSView {
+    private var glassBacking: NSView?
+    private let tintLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = .clear
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: bounds)
+            glass.style = .clear
+            glass.autoresizingMask = [.width, .height]
+            addSubview(glass)
+            glassBacking = glass
+        }
+
+        tintLayer.frame = bounds
+        layer?.addSublayer(tintLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        glassBacking?.frame = bounds
+        tintLayer.frame = bounds
+    }
+
+    func configure(tint: NSColor, opacity: Double, cornerRadius: CGFloat, showBorder: Bool) {
+        let clampedAlpha = CGFloat(max(0.05, min(0.85, opacity)))
+        if #available(macOS 26.0, *), let glass = glassBacking as? NSGlassEffectView {
+            glass.cornerRadius = cornerRadius
+            glass.tintColor = tint.withAlphaComponent(clampedAlpha * 0.65)
+            tintLayer.backgroundColor = tint.withAlphaComponent(clampedAlpha * 0.35).cgColor
+        } else {
+            tintLayer.backgroundColor = tint.withAlphaComponent(clampedAlpha).cgColor
+        }
+        tintLayer.cornerRadius = cornerRadius
+        tintLayer.cornerCurve = .continuous
+        tintLayer.borderWidth = showBorder ? 0.75 : 0.0
+        tintLayer.borderColor = showBorder ? NSColor.white.withAlphaComponent(0.24).cgColor : nil
     }
 }

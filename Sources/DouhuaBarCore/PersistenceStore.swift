@@ -1,8 +1,11 @@
 import Foundation
+import os
 
 /// Persists Douhua Bar settings safely using atomic JSON writes and portable import/export bundles.
 public final class PersistenceStore: Sendable {
     public let fileURL: URL
+    private let ioQueue = DispatchQueue(label: "com.douhuabar.persistence.io", qos: .utility)
+    private let pendingSnapshotLock = OSAllocatedUnfairLock<DouhuaBarSettings?>(initialState: nil)
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
@@ -58,6 +61,52 @@ public final class PersistenceStore: Sendable {
         Self.tightenPermissions(dir: dir, file: fileURL)
         if settings.dotfilesSyncEnabled {
             try? syncDotfiles(settings)
+        }
+    }
+
+    /// Coalesces rapid updates and writes the latest settings snapshot off the main actor on a serial utility queue.
+    public func saveAsync(
+        _ settings: DouhuaBarSettings,
+        onError: (@Sendable (Error) -> Void)? = nil
+    ) {
+        let shouldSchedule = pendingSnapshotLock.withLock { pending -> Bool in
+            let wasEmpty = (pending == nil)
+            pending = settings
+            return wasEmpty
+        }
+        guard shouldSchedule else { return }
+        ioQueue.async { [self] in
+            while true {
+                let next: DouhuaBarSettings? = pendingSnapshotLock.withLock { pending in
+                    let current = pending
+                    pending = nil
+                    return current
+                }
+                guard let snapshot = next else { break }
+                do {
+                    try self.save(snapshot)
+                } catch {
+                    onError?(error)
+                }
+            }
+        }
+    }
+
+    /// Synchronously drains any queued async saves (optionally replacing with `finalSnapshot`), used during shutdown.
+    public func flushPendingSavesSync(_ finalSnapshot: DouhuaBarSettings? = nil) throws {
+        if let finalSnapshot {
+            pendingSnapshotLock.withLock { $0 = finalSnapshot }
+        }
+        try ioQueue.sync {
+            while true {
+                let next: DouhuaBarSettings? = pendingSnapshotLock.withLock { pending in
+                    let current = pending
+                    pending = nil
+                    return current
+                }
+                guard let snapshot = next else { break }
+                try self.save(snapshot)
+            }
         }
     }
 
@@ -206,7 +255,8 @@ public final class PersistenceStore: Sendable {
         }
         if let hoverDelay = (raw["ShowOnHoverDelay"] as? NSNumber)?.doubleValue, hoverDelay.isFinite, hoverDelay >= 0 {
             let ms = hoverDelay <= 10.0 ? hoverDelay * 1000.0 : hoverDelay
-            updated.hoverTriggerDelayMs = max(100, min(2000, Int(ms.rounded())))
+            let range = DouhuaBarSettings.hoverTriggerDelayRange
+            updated.hoverTriggerDelayMs = max(range.lowerBound, min(range.upperBound, Int(ms.rounded())))
         }
         if let enableScroll = raw["ShowOnScroll"] as? Bool {
             updated.enableScrollTrigger = enableScroll

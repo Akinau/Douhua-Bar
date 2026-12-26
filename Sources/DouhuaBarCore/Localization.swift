@@ -116,6 +116,12 @@ public struct L10n: Sendable, Equatable {
         case .microphoneActive: return pick("麦克风占用录音时", "マイク使用中", "When Microphone is Active")
         case .screenSharingActive: return pick("会议 / 演示软件前台或系统录屏时", "会議 / プレゼンアプリ最前面または画面収録中", "Conferencing / Keynote Frontmost or Screen Capture")
         case .frontmostApp(_, let name): return pick("打开 \(name) 时", "\(name) が最前面の時", "When \(name) is Frontmost")
+        case .wifiSSID(let ssid): return pick("连接 Wi-Fi「\(ssid)」时", "Wi-Fi「\(ssid)」接続時", "When on Wi-Fi “\(ssid)”")
+        case .batteryBelow(let pct): return pick("电池电量低于 \(pct)% 时", "バッテリー残量 \(pct)% 未満時", "When Battery ≤ \(pct)%")
+        case .timeSchedule(let start, let end):
+            let s = String(format: "%02d:%02d", start / 60, start % 60)
+            let e = String(format: "%02d:%02d", end / 60, end % 60)
+            return pick("每日 \(s)–\(e)", "毎日 \(s)–\(e)", "Daily \(s)–\(e)")
         }
     }
 
@@ -800,4 +806,58 @@ public struct L10n: Sendable, Equatable {
         }
         return pick("配置读取失败，且备份失败", "設定の読み込みとバックアップに失敗しました", "Settings could not be read or backed up")
     }
+
+    // MARK: - Phase 2 & 3 Features (Empty Click, Big Screen, Fallback, Triggers, Visual Diff, SubBar, Per-Item Hotkeys, System Modules)
+    public var emptyMenuBarClickTitle: String { pick("点击菜单栏空白处触发", "メニューバーの空白クリックで展開", "Empty Menu Bar Click Trigger") }
+    public var emptyMenuBarClickDesc: String { pick("仅在左侧应用菜单与右侧图标/刘海之间的安全空白区生效，绝不误触菜单。", "左側のアプリメニューと右側アイコン／ノッチの間の安全な空白領域でのみ動作します。", "Only fires inside safe empty space between left app menus and right status items/notch.") }
+    public var emptyClickDisabled: String { pick("禁用", "オフ", "Off") }
+    public var emptyClickSingle: String { pick("单击空白处", "シングルクリック", "Single Click") }
+    public var emptyClickDouble: String { pick("双击空白处", "ダブルクリック", "Double Click") }
+
+    public var bigScreenAutoExpandTitle: String { pick("外接大屏自动展开隐藏项", "大画面ディスプレイで自動展開", "Auto-Expand on Big External Display") }
+    public var bigScreenAutoExpandDesc: String { pick("在无刘海且宽度达标的显示器上自动行内展开隐藏项目，回到笔记本内屏自动收起。", "ノッチなしの広いディスプレイでは自動で展開し、内蔵画面に戻ると収納します。", "Automatically expands hidden items inline on wide non-notch displays and collapses on compact screens.") }
+    public var bigScreenMinWidthLabel: String { pick("大屏最小宽度", "最小画面幅", "Minimum Display Width") }
+
+    public var overflowAutoFallbackTitle: String { pick("空间不足时自动降级为悬浮栏", "幅不足時は自動でフローティングバーに切替", "Auto-Fallback to Floating Bar on Overflow") }
+    public var overflowAutoFallbackDesc: String { pick("选择行内展开但刘海右侧空间放不下隐藏图标时，自动弹出液态玻璃悬浮栏避免截断。", "インライン展開時にノッチ右側へ収まらない場合、フローティングバーで安全に表示します。", "When inline expansion cannot fit right of the notch, automatically opens the floating bar instead.") }
+
+    public var roundTopCornersTitle: String { pick("屏幕顶部圆角遮罩", "画面上部コーナーを丸くする", "Round Top Screen Corners") }
+    public var roundTopCornersRadiusLabel: String { pick("顶部圆角半径", "コーナー半径", "Corner Radius") }
+
+    public var visualBadgeDiffToggle: String { pick("检测图标红点 / 视觉徽章变化", "アイコンのバッジ・色変化を検出", "Detect Visual Badge / Red-Dot Changes") }
+    public var visualBadgeDiffDesc: String { pick("在截图刷新时通过 16×16 缩略指纹感知红点/色彩变化；原生隐藏态下不会为已隐藏图标在后台静默录屏，避免系统频闪录屏指示点。", "プレビュー更新時に16×16差分でバッジ・色変化を検知します。ネイティブ非表示中は裏で画面収録せず、収録インジケーター点滅を防ぎます。", "Detects red-dot or color badge updates via 16×16 pixel diff whenever icon snapshots refresh; skips background capture while concealed in native mode to avoid screen-recording indicator flashes.") }
+    public var visualDiffThresholdLabel: String { pick("视觉变化灵敏度阈值", "変化検出しきい値", "Difference Threshold") }
+
+    public var triggerRestorePolicyLabel: String { pick("条件结束后", "条件終了後", "When Condition Ends") }
+    public var triggerRestoreKeepApplied: String { pick("保持已切换状态", "そのまま維持", "Keep Applied") }
+    public var triggerRestorePrevious: String { pick("自动恢复此前状态", "元の状態に自動復帰", "Restore Previous State") }
+    public var triggerCondWiFiSSID: String { pick("连接指定 Wi-Fi", "指定 Wi-Fi 接続", "Wi-Fi Network (SSID)") }
+    public var triggerCondBatteryBelow: String { pick("电池电量低于阈值", "バッテリー残量低下", "Battery Below Threshold") }
+    public var triggerCondTimeSchedule: String { pick("每日定时时段", "毎日の時間帯", "Daily Time Schedule") }
+    public var triggerWiFiPlaceholder: String { pick("输入 Wi-Fi 名称（SSID）", "Wi-Fi 名 (SSID)", "Enter Wi-Fi SSID") }
+    public var triggerBatteryThresholdLabel: String { pick("触发电量百分比", "しきい値 (%)", "Threshold (%)") }
+    public var triggerStartTimeLabel: String { pick("开始时间", "開始時刻", "Start") }
+    public var triggerEndTimeLabel: String { pick("结束时间", "終了時刻", "End") }
+
+    public var subBarPinFolderToggle: String { pick("作为独立文件夹驻留顶栏（SubBar）", "メニューバーにフォルダとして常駐 (SubBar)", "Pin as Menu Bar Folder (SubBar)") }
+    public var subBarPinFolderDesc: String { pick("在顶栏显示该分组专属图标，点击仅弹出此分组内的图标胶囊栏。", "専用のフォルダアイコンを常駐させ、クリックでグループ項目のみを開きます。", "Shows a dedicated status item in the menu bar that pops open only this group's items.") }
+
+    public var perItemHotkeysTitle: String { pick("单图标直达全局快捷键", "項目別の直接ショートカット", "Per-Item Direct Hotkeys") }
+    public var perItemHotkeysDesc: String { pick("为常用隐藏图标绑定专属热键，按键直接无感触发其原生菜单，无需先展开悬浮栏。", "よく使う非表示アイコンに直接キーを割り当て、バーを開かずにメニューを起動します。", "Bind global shortcuts to hidden items to pop open their native menus directly without opening the bar.") }
+    public var perItemHotkeyRecordHint: String { pick("按下快捷键（Esc 清除）", "キーを押す（Esc で解除）", "Press shortcut (Esc clears)") }
+    public var perItemHotkeyClearBtn: String { pick("清除", "解除", "Clear") }
+
+    public var systemModulesManageTitle: String { pick("控制中心系统模块快捷开关", "コントロールセンター項目の表示切替", "Control Center System Modules") }
+    public var systemModulesManageDesc: String { pick("直接控制 Wi-Fi、蓝牙、专注模式、电池等系统原生模块在顶栏的显示或隐藏（支持一键恢复）。", "Wi-Fi・Bluetooth・集中モード等の表示／非表示を直接切り替えられます（復元ログ付き）。", "Toggle native macOS Control Center modules directly in the menu bar with rollback journal support.") }
+    public var systemModulesRestoreBtn: String { pick("恢复系统模块默认", "システム項目を復元", "Restore Journaled Modules") }
+
+    public var wifiLocationPermissionNotice: String { pick("macOS 要求授予「定位服务」权限才能读取当前连接的 Wi-Fi 名称（SSID）。未授权时该触发器不会生效。", "macOS では現在の Wi-Fi 名（SSID）を取得するために「位置情報サービス」権限が必要です。未許可の場合このトリガーは動作しません。", "macOS requires Location Services permission to read the current Wi-Fi network name (SSID). This trigger will not fire until granted.") }
+    public var wifiLocationAuthorizeBtn: String { pick("授权定位权限", "位置情報を許可", "Grant Location Access") }
+    public var wifiLocationOpenSettingsBtn: String { pick("打开定位设置", "位置情報設定を開く", "Open Location Settings") }
+    public var triggerScheduleSameTimeWarning: String { pick("开始时间与结束时间不能相同", "開始時刻と終了時刻は異なる必要があります", "Start and end times cannot be identical") }
+    public var resetMainIconPositionBtn: String { pick("找回 / 重置主按钮位置", "メインボタンの位置をリセット", "Locate / Reset Main Icon Position") }
+    public var mainIconHiddenBannerText: String { pick("您当前开启了「隐藏 Douhua Bar 状态栏主图标」，顶栏将不显示主按钮。", "「Douhua Bar メインアイコンを隠す」が有効なため、メニューバーに表示されていません。", "“Hide Douhua Bar Status Icon” is currently enabled, so the main button is hidden.") }
+    public var showMainIconNowBtn: String { pick("立即显示主图标", "メインアイコンを表示", "Show Main Icon Now") }
+    public var mainIconCrowdedBannerText: String { pick("检测到顶栏空间拥挤导致 Douhua Bar 主按钮被遮挡或挤出可见区。", "メニューバーの混雑により Douhua Bar のメインボタンが隠れている可能性があります。", "Menu bar crowding may have pushed Douhua Bar’s main button out of view.") }
+    public var mainIconResetDoneBanner: String { pick("✓ 已恢复并定位 Douhua Bar 主按钮", "✓ Douhua Bar メインボタンを復元しました", "✓ Restored and positioned Douhua Bar main icon") }
 }

@@ -28,8 +28,8 @@ final class NativeAssessmentHidingService {
     private(set) var activeConcealedBundleIDs: Set<String> = []
     private(set) var lastErrorDescription: String?
 
-    var clockFrameProvider: (() -> CGRect?)?
-    var controlCenterFrameProvider: (() -> CGRect?)?
+    var clockFramesProvider: (() -> [CGRect])?
+    var controlCenterFramesProvider: (() -> [CGRect])?
     var onBeforeEndGlobalSuspension: (() -> Void)?
     var onSystemFocusStateMayHaveChanged: (() -> Void)?
     var onNeedReconcile: (() -> Void)?
@@ -58,6 +58,7 @@ final class NativeAssessmentHidingService {
     private var sawClickInsideControlCenterPopover: Bool = false
     private var isWatchingControlCenterPopover: Bool = false
     private var activeVisibilityCovers: [UUID: (windows: [NSWindow], watchdog: Task<Void, Never>)] = [:]
+    private var reusableVisibilityCoverPool: [CGDirectDisplayID: (window: NSWindow, imageView: NSImageView)] = [:]
 
     var activeTemporaryRevealBundles: Set<String> {
         Set(temporaryRevealLeases.values)
@@ -493,9 +494,11 @@ final class NativeAssessmentHidingService {
 
     private func installClockMouseMonitorIfNeeded() {
         guard clockMouseMonitor == nil else { return }
-        clockMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+        clockMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            if SyntheticEventTag.isDouhuaSynthetic(event) { return }
+            let location = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
-                self?.handleGlobalLeftMouseDownForClockBridge()
+                self?.handleGlobalLeftMouseDownForClockBridge(mouseLoc: location)
             }
         }
     }
@@ -507,7 +510,7 @@ final class NativeAssessmentHidingService {
         }
     }
 
-    private func handleGlobalLeftMouseDownForClockBridge() {
+    private func handleGlobalLeftMouseDownForClockBridge(mouseLoc: NSPoint = NSEvent.mouseLocation) {
         guard isAssertionActive else {
             return
         }
@@ -517,35 +520,32 @@ final class NativeAssessmentHidingService {
         guard primaryHeight > 0 else { return }
         let menuBarHeight = max(28.0, primaryScreen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 38.0)
 
-        let mouseLoc = NSEvent.mouseLocation
+        let clickedScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.screens.first
+        let clickedTopY = clickedScreen?.frame.maxY ?? primaryHeight
 
         if isWatchingControlCenterPopover,
            Self.isPointInsideControlCenterPopoverWindow(appKitPoint: mouseLoc, primaryScreenHeight: primaryHeight)
-            || mouseLoc.y < primaryHeight - menuBarHeight {
+            || mouseLoc.y < clickedTopY - menuBarHeight {
             sawClickInsideControlCenterPopover = true
         }
 
-        if let cgClockFrame = clockFrameProvider?(),
-           cgClockFrame.width > 4,
-           cgClockFrame.height > 4 {
+        let clockFrames = clockFramesProvider?() ?? []
+        for cgClockFrame in clockFrames where cgClockFrame.width > 4 && cgClockFrame.height > 4 {
             let appKitClockRect = ScreenCoordinateSpace.quartzToAppKit(
                 cgClockFrame,
                 primaryScreenHeight: primaryHeight
             ).insetBy(dx: -4, dy: -4)
 
             if appKitClockRect.contains(mouseLoc) {
-                // Briefly drop the MenuBarClientCore assertion so Notification Center can open cleanly
-                // when the user clicks the top-right Clock under macOS 27 Assessment Mode.
+                // Zero-flash Notification Center activation (Bartender 7 GoldenGateClockActivationBridge pattern):
+                // post the system Notification Center symbolic hotkey directly WITHOUT dropping MBAssessmentModeAssertion
+                // for 1.5s, so hidden third-party icons never flash onscreen.
                 clockRestoreTask?.cancel()
-                let lease = beginGlobalSuspension(reason: "clockNotificationCenterBridge")
                 clockRestoreTask = Task { @MainActor [weak self] in
-                    defer {
-                        self?.endGlobalSuspension(lease)
-                    }
-                    try? await Task.sleep(for: .milliseconds(70))
+                    try? await Task.sleep(for: .milliseconds(35))
                     guard !Task.isCancelled else { return }
                     Self.postNotificationCenterShortcut()
-                    try? await Task.sleep(for: .milliseconds(1500))
+                    try? await Task.sleep(for: .milliseconds(450))
                     guard !Task.isCancelled, let self else { return }
                     self.onBeforeEndGlobalSuspension?()
                 }
@@ -553,22 +553,17 @@ final class NativeAssessmentHidingService {
             }
         }
 
-        if let cgCCFrame = controlCenterFrameProvider?(),
-           cgCCFrame.width > 4,
-           cgCCFrame.height > 4 {
+        let ccFrames = controlCenterFramesProvider?() ?? []
+        for cgCCFrame in ccFrames where cgCCFrame.width > 4 && cgCCFrame.height > 4 {
             let baseCCRect = ScreenCoordinateSpace.quartzToAppKit(
                 cgCCFrame,
                 primaryScreenHeight: primaryHeight
             )
-            let appKitCCRect = CGRect(
-                x: baseCCRect.minX - 6,
-                y: primaryHeight - menuBarHeight,
-                width: baseCCRect.width + 12,
-                height: menuBarHeight
-            )
+            let appKitCCRect = baseCCRect.insetBy(dx: -6, dy: -4)
 
             if appKitCCRect.contains(mouseLoc) {
                 watchControlCenterPopoverForFocusChange()
+                return
             }
         }
     }
@@ -601,12 +596,11 @@ final class NativeAssessmentHidingService {
     }
 
     private nonisolated static func controlCenterPopoverWindowFrames() -> [CGRect] {
-        var ccPIDs = Set<Int32>()
-        for bid in ["com.apple.controlcenter", "com.apple.MenuBarAgent", "com.apple.Focus"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
-                ccPIDs.insert(app.processIdentifier)
-            }
-        }
+        let ccPIDs = RunningAppCache.pids(forBundleIDs: [
+            "com.apple.controlcenter",
+            "com.apple.MenuBarAgent",
+            "com.apple.Focus"
+        ])
         guard !ccPIDs.isEmpty,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -618,8 +612,7 @@ final class NativeAssessmentHidingService {
                   let dict = win[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary),
                   bounds.width >= 120,
-                  bounds.height >= 90,
-                  bounds.minY >= 20 else {
+                  bounds.height >= 90 else {
                 continue
             }
             frames.append(bounds)
@@ -638,9 +631,18 @@ final class NativeAssessmentHidingService {
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             let excludedOwn = shareable.windows.filter { $0.owningApplication?.processID == ownPID }
-            var createdWindows: [NSWindow] = []
+            struct ScreenCoverSpec: @unchecked Sendable {
+                let index: Int
+                let displayID: CGDirectDisplayID
+                let rect: NSRect
+                let stripW: CGFloat
+                let stripH: CGFloat
+                let filter: SCContentFilter
+                let config: SCStreamConfiguration
+            }
 
-            for screen in NSScreen.screens {
+            var specs: [ScreenCoverSpec] = []
+            for (idx, screen) in NSScreen.screens.enumerated() {
                 let stripH = screen.auxiliaryTopRightArea?.height
                     ?? max(28.0, NSStatusBar.system.thickness + 4.0)
                 let stripW = screen.frame.width
@@ -663,42 +665,75 @@ final class NativeAssessmentHidingService {
                 config.showsCursor = false
                 config.capturesAudio = false
 
-                guard let cgImage = try? await SCScreenshotManager.captureImage(
-                    contentFilter: filter,
-                    configuration: config
-                ) else {
-                    continue
-                }
-
-                let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: stripW, height: stripH))
                 let rect = NSRect(
                     x: screen.frame.minX,
                     y: screen.frame.maxY - stripH,
                     width: stripW,
                     height: stripH
                 )
-                let coverWindow = NSWindow(
-                    contentRect: rect,
-                    styleMask: [.borderless],
-                    backing: .buffered,
-                    defer: false
-                )
-                coverWindow.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-                coverWindow.isOpaque = false
-                coverWindow.backgroundColor = .clear
-                coverWindow.hasShadow = false
-                coverWindow.ignoresMouseEvents = true
-                coverWindow.sharingType = .none
-                coverWindow.tabbingMode = .disallowed
-                coverWindow.isRestorable = false
-                coverWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+                specs.append(ScreenCoverSpec(index: idx, displayID: displayID, rect: rect, stripW: stripW, stripH: stripH, filter: filter, config: config))
+            }
 
-                let imageView = NSImageView(frame: NSRect(origin: .zero, size: rect.size))
-                imageView.image = nsImage
-                imageView.imageScaling = .scaleAxesIndependently
-                coverWindow.contentView = imageView
-                coverWindow.orderFrontRegardless()
-                createdWindows.append(coverWindow)
+            let captured: [(index: Int, displayID: CGDirectDisplayID, rect: NSRect, stripW: CGFloat, stripH: CGFloat, cgImage: CGImage)] = await withTaskGroup(
+                of: (Int, CGDirectDisplayID, NSRect, CGFloat, CGFloat, CGImage?).self
+            ) { group in
+                for spec in specs {
+                    group.addTask {
+                        let image = try? await SCScreenshotManager.captureImage(
+                            contentFilter: spec.filter,
+                            configuration: spec.config
+                        )
+                        return (spec.index, spec.displayID, spec.rect, spec.stripW, spec.stripH, image)
+                    }
+                }
+                var out: [(Int, CGDirectDisplayID, NSRect, CGFloat, CGFloat, CGImage)] = []
+                for await item in group {
+                    if let img = item.5 {
+                        out.append((item.0, item.1, item.2, item.3, item.4, img))
+                    }
+                }
+                return out.sorted { $0.0 < $1.0 }
+            }
+
+            var createdWindows: [NSWindow] = []
+            for item in captured {
+                let nsImage = NSImage(cgImage: item.cgImage, size: NSSize(width: item.stripW, height: item.stripH))
+                let pooledEntry: (window: NSWindow, imageView: NSImageView)
+                if let existing = reusableVisibilityCoverPool[item.displayID] {
+                    pooledEntry = existing
+                } else {
+                    let coverWindow = NSWindow(
+                        contentRect: item.rect,
+                        styleMask: [.borderless],
+                        backing: .buffered,
+                        defer: false
+                    )
+                    coverWindow.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+                    coverWindow.isOpaque = false
+                    coverWindow.backgroundColor = .clear
+                    coverWindow.hasShadow = false
+                    coverWindow.ignoresMouseEvents = true
+                    coverWindow.sharingType = .none
+                    coverWindow.tabbingMode = .disallowed
+                    coverWindow.isRestorable = false
+                    coverWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+                    coverWindow.setAccessibilityElement(false)
+                    coverWindow.setAccessibilityHidden(true)
+
+                    let imageView = NSImageView(frame: NSRect(origin: .zero, size: item.rect.size))
+                    imageView.imageScaling = .scaleAxesIndependently
+                    coverWindow.contentView = imageView
+                    _ = WindowServerBridge.applyStickyWindowTag(windowNumber: coverWindow.windowNumber)
+                    pooledEntry = (coverWindow, imageView)
+                    reusableVisibilityCoverPool[item.displayID] = pooledEntry
+                }
+                if pooledEntry.window.frame != item.rect {
+                    pooledEntry.window.setFrame(item.rect, display: false)
+                }
+                pooledEntry.imageView.frame = NSRect(origin: .zero, size: item.rect.size)
+                pooledEntry.imageView.image = nsImage
+                pooledEntry.window.orderFrontRegardless()
+                createdWindows.append(pooledEntry.window)
             }
 
             guard !createdWindows.isEmpty else { return nil }
@@ -708,6 +743,10 @@ final class NativeAssessmentHidingService {
                 self?.endVisibilityCover(token)
             }
             activeVisibilityCovers[token] = (createdWindows, watchdog)
+            // ProMotion-aware two-frame sync wait (~17ms on 120Hz displays, ~34ms on 60Hz displays)
+            let maxFPS = max(30, NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60)
+            let syncWaitMs = max(12, Int(ceil(2000.0 / Double(maxFPS))))
+            try? await Task.sleep(for: .milliseconds(syncWaitMs))
             return token
         } catch {
             return nil

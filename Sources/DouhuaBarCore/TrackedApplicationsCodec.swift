@@ -449,29 +449,31 @@ public enum TrackedApplicationsPlistCodec {
                 matchedHiddenBundleIDs.formUnion(matchedHidden)
                 let combinedKeys = entryBundles.union(entryPathKeys)
                 let trackingKeys: Set<String> = combinedKeys.isEmpty ? matchedHidden : combinedKeys
-                activelyHiddenJournalKeys.formUnion(trackingKeys)
                 allSeenTrackingKeys.formUnion(trackingKeys)
-                for key in trackingKeys {
-                    if updatedJournal[key] == nil || updatedJournal[key] == false {
-                        updatedJournal[key] = true
-                    }
-                }
                 if currentAllowed != false {
+                    for key in trackingKeys {
+                        updatedJournal[key] = true
+                        activelyHiddenJournalKeys.insert(key)
+                        appliedStatesByKeyLower[key] = false
+                    }
                     entry["isAllowed"] = false
                     entries[idx] = entry
                     changedBundleIDs.formUnion(matchedHidden)
-                    for key in trackingKeys {
-                        appliedStatesByKeyLower[key] = false
+                } else {
+                    // Entry is already `isAllowed == false` on disk:
+                    // Preserve any key that Douhua Bar previously hid & journaled,
+                    // but NEVER claim ownership of an entry the user disabled in System Settings (`updatedJournal[key] == nil`).
+                    for key in trackingKeys where updatedJournal[key] != nil {
+                        activelyHiddenJournalKeys.insert(key)
                     }
                 }
-            } else if !matchedForceAllow.isEmpty || !matchedAlwaysShown.isEmpty {
-                let forcedKeys = matchedForceAllow.union(matchedAlwaysShown)
+            } else if !matchedForceAllow.isEmpty {
                 if currentAllowed != true {
                     entry["isAllowed"] = true
                     entries[idx] = entry
-                    changedBundleIDs.formUnion(forcedKeys)
+                    changedBundleIDs.formUnion(matchedForceAllow)
                     let stateKeys = entryBundles.union(entryPathKeys)
-                    for key in (stateKeys.isEmpty ? forcedKeys : stateKeys) {
+                    for key in (stateKeys.isEmpty ? matchedForceAllow : stateKeys) {
                         appliedStatesByKeyLower[key] = true
                     }
                 }
