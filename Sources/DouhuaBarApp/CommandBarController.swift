@@ -38,12 +38,43 @@ enum CommandSearchEntry: Identifiable, Equatable {
 @MainActor
 @Observable
 final class CommandBarViewModel {
+    private struct EntriesCacheKey: Equatable {
+        let query: String
+        let scope: CommandFilterScope
+        let language: AppLanguage
+        let displayMode: SeparatorDisplayMode
+        let isFocusModeActive: Bool
+        let itemIDs: [String]
+        let subMenuCount: Int
+        let groupIDs: [UUID]
+        let profileIDs: [UUID]
+        let activeProfileID: UUID
+    }
+
     var query: String = ""
     var selectedIndex: Int = 0
     var scope: CommandFilterScope = .all
 
+    @ObservationIgnored private var lastCacheKey: EntriesCacheKey?
+    @ObservationIgnored private var cachedEntries: [CommandSearchEntry] = []
+
     func entries(appState: AppState) -> [CommandSearchEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = EntriesCacheKey(
+            query: trimmed,
+            scope: scope,
+            language: appState.settings.language,
+            displayMode: appState.displayMode,
+            isFocusModeActive: appState.isFocusModeActive,
+            itemIDs: appState.items.map(\.id),
+            subMenuCount: appState.subMenuNodes.count,
+            groupIDs: appState.settings.activeProfile.groups.map(\.id),
+            profileIDs: appState.settings.profiles.map(\.id),
+            activeProfileID: appState.settings.activeProfileId
+        )
+        if lastCacheKey == cacheKey {
+            return cachedEntries
+        }
         let lowerQuery = trimmed.lowercased()
         let l10n = appState.l10n
         var combined: [CommandSearchEntry] = []
@@ -109,6 +140,8 @@ final class CommandBarViewModel {
             }
             combined.append(contentsOf: matchingProfiles.map { .preset($0) })
         }
+        lastCacheKey = cacheKey
+        cachedEntries = combined
         return combined
     }
 }
@@ -265,27 +298,35 @@ final class CommandBarController {
                 }
                 return nil
             default:
-                if event.modifierFlags.contains(.command), !entries.isEmpty {
-                    let safeIdx = max(0, min(self.viewModel.selectedIndex, entries.count - 1))
-                    let selected = entries[safeIdx]
-                    switch event.keyCode {
-                    case 35: // ⌘P -> Pin to Always Shown
-                        if case .menuItem(let item) = selected {
-                            appState.moveItem(item, to: .alwaysShown)
-                            return nil
+                if event.modifierFlags.contains(.command) {
+                    if event.keyCode == 12 { // ⌘Q -> Quit selected third-party app with confirmation, or dismiss palette
+                        if !entries.isEmpty {
+                            let safeIdx = max(0, min(self.viewModel.selectedIndex, entries.count - 1))
+                            if case .menuItem(let item) = entries[safeIdx], !item.isSystemItem {
+                                appState.confirmAndQuitMenuBarApp(pid: item.pid, appName: item.ownerName)
+                                return nil
+                            }
                         }
-                    case 4: // ⌘H -> Archive to Always Hidden
-                        if case .menuItem(let item) = selected {
-                            appState.moveItem(item, to: .alwaysHidden)
-                            return nil
+                        self.hide()
+                        return nil
+                    }
+                    if !entries.isEmpty {
+                        let safeIdx = max(0, min(self.viewModel.selectedIndex, entries.count - 1))
+                        let selected = entries[safeIdx]
+                        switch event.keyCode {
+                        case 35: // ⌘P -> Pin to Always Shown
+                            if case .menuItem(let item) = selected {
+                                appState.moveItem(item, to: .alwaysShown)
+                                return nil
+                            }
+                        case 4: // ⌘H -> Archive to Always Hidden
+                            if case .menuItem(let item) = selected {
+                                appState.moveItem(item, to: .alwaysHidden)
+                                return nil
+                            }
+                        default:
+                            break
                         }
-                    case 12: // ⌘Q -> Quit app owning the menu bar item
-                        if case .menuItem(let item) = selected, !item.isSystemItem {
-                            appState.confirmAndQuitMenuBarApp(pid: item.pid, appName: item.ownerName)
-                            return nil
-                        }
-                    default:
-                        break
                     }
                 }
                 if event.modifierFlags.contains(.command),

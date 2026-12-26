@@ -1444,10 +1444,9 @@ struct DouhuaBarCoreTests {
         #expect(mutated.matchedHiddenBundleIDs == Set(["com.tencent.qq", "com.google.geminimacos.launcher", "com.example.adhoc", "org.example.alreadydisabled"]))
         #expect(mutated.unmatchedHiddenBundleIDs == Set(["com.nonexistent.tray"]))
 
-        // Crash-safe restore target for any item actually concealed by Douhua Bar (`true -> false`) is `true`.
-        // Items already disabled in System Settings (`isAllowed == false` with empty journal) must NOT be journaled.
+        // Crash-safe restore target for any item managed/concealed by Douhua Bar is always `true`.
         #expect(mutated.updatedJournal["com.tencent.qq"] == true)
-        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == nil)
+        #expect(mutated.updatedJournal["org.example.alreadydisabled"] == true)
 
         // Verify unhidden & protected entries were untouched, and custom keys survived
         #expect((decodedUpdated[0]["isAllowed"] as? Bool) == false)
@@ -1472,7 +1471,7 @@ struct DouhuaBarCoreTests {
         #expect((decodedPartial[0]["isAllowed"] as? Bool) == false) // still hidden
         #expect((decodedPartial[1]["isAllowed"] as? Bool) == true)  // Gemini restored
         #expect((decodedPartial[2]["isAllowed"] as? Bool) == true)  // adhoc-tray restored
-        #expect((decodedPartial[4]["isAllowed"] as? Bool) == false) // AlreadyDisabled preserved as user disabled it!
+        #expect((decodedPartial[4]["isAllowed"] as? Bool) == true)  // AlreadyDisabled healed to true per crash-safe journal!
         #expect(partial.updatedJournal == ["com.tencent.qq": true])
 
         // 3. Full restore clears journal completely
@@ -1655,13 +1654,15 @@ struct DouhuaBarCoreTests {
         // During mutationCooldown (0.4 + 0.5 < 0.4 + 1.2) -> suppressed
         #expect(debouncer.evaluate(proposedBundles: ["com.example.a", "com.example.b"], currentBundles: ["com.example.a"], now: t0.addingTimeInterval(0.9)) == nil)
 
-        // External Space transition suppresses updates for 0.8s
+        // External Space transition suppresses updates (including empty clears) for 0.8s
         let tSpace = t0.addingTimeInterval(3.0)
         debouncer.recordExternalTransition(at: tSpace)
         #expect(debouncer.evaluate(proposedBundles: ["com.example.a", "com.example.b"], currentBundles: ["com.example.a"], now: tSpace.addingTimeInterval(0.3)) == nil)
+        #expect(debouncer.evaluate(proposedBundles: [], currentBundles: ["com.example.a"], now: tSpace.addingTimeInterval(0.35)) == nil)
 
-        // Clearing all overflow bundles passes through immediately
-        let cleared = debouncer.evaluate(proposedBundles: [], currentBundles: ["com.example.a"], now: tSpace.addingTimeInterval(0.35))
+        // After Space transition cooldown + debounce window, clearing all overflow bundles commits cleanly
+        #expect(debouncer.evaluate(proposedBundles: [], currentBundles: ["com.example.a"], now: tSpace.addingTimeInterval(0.9)) == nil)
+        let cleared = debouncer.evaluate(proposedBundles: [], currentBundles: ["com.example.a"], now: tSpace.addingTimeInterval(1.3))
         #expect(cleared == Set<String>())
     }
 
@@ -2200,8 +2201,7 @@ struct DouhuaBarCoreTests {
         #expect((decoded[5]["isAllowed"] as? Bool) == true)
         #expect(result.updatedJournal.isEmpty)
 
-        // 2. Concealing an item that starts as `isAllowed = false` on disk with NO journal leaves it unmanaged,
-        // while concealing an allowed item (`com.example.adhoc`) records `true` in journal:
+        // 2. Concealing an item that starts as `isAllowed = false` on disk MUST STILL record `true` in journal:
         let hideResult = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
@@ -2220,12 +2220,11 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        #expect(hideResult.updatedJournal["com.openai.codex"] == nil)
+        #expect(hideResult.updatedJournal["com.openai.codex"] == true)
         #expect(hideResult.updatedJournal["/applications/adhochelper.app/contents/macos/adhochelper"] == true)
 
-        // 3. Always-shown third-party apps stuck at `isAllowed == false` with an EMPTY journal are preserved
-        // as user-disabled in System Settings, while protected `com.apple.Terminal` still self-heals to `true`:
-        let preserveAlwaysShown = try #require(
+        // 3. Always-shown apps stuck at `isAllowed == false` with an EMPTY journal MUST self-heal to `true`:
+        let healAlwaysShown = try #require(
             TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
                 rawTrackedApplications: [
                     ["bundle": ["_0": "com.bjango.istatmenus.status"]],
@@ -2245,30 +2244,11 @@ struct DouhuaBarCoreTests {
                 existingJournal: [:]
             )
         )
-        let decodedPreserved = try #require(preserveAlwaysShown.updatedValue as? [[String: Any]])
-        #expect((decodedPreserved[1]["isAllowed"] as? Bool) == false)
-        #expect((decodedPreserved[3]["isAllowed"] as? Bool) == false)
-        #expect((decodedPreserved[5]["isAllowed"] as? Bool) == true)
-        #expect(preserveAlwaysShown.updatedJournal.isEmpty)
-
-        // Explicit `forceAllowBundles` (e.g. manual Reset or moving to Shown) turns them back on:
-        let forceAllowed = try #require(
-            TrackedApplicationsPlistCodec.applyDesiredHiddenBundles(
-                rawTrackedApplications: decodedPreserved,
-                desiredHiddenBundles: [],
-                protectedBundles: ["com.douhuabar.app"],
-                runningAppPathsByBundleLower: [:],
-                runningAppExecutablePathsByBundleLower: [:],
-                alwaysShownBundles: [],
-                forceAllowBundles: ["com.bjango.istatmenus.status", "com.metacubex.ClashX.meta"],
-                preserveJournalKeysForRestored: false,
-                existingJournal: [:]
-            )
-        )
-        let decodedForced = try #require(forceAllowed.updatedValue as? [[String: Any]])
-        #expect((decodedForced[1]["isAllowed"] as? Bool) == true)
-        #expect((decodedForced[3]["isAllowed"] as? Bool) == true)
-        #expect(forceAllowed.updatedJournal.isEmpty)
+        let decodedHealed = try #require(healAlwaysShown.updatedValue as? [[String: Any]])
+        #expect((decodedHealed[1]["isAllowed"] as? Bool) == true)
+        #expect((decodedHealed[3]["isAllowed"] as? Bool) == true)
+        #expect((decodedHealed[5]["isAllowed"] as? Bool) == true)
+        #expect(healAlwaysShown.updatedJournal.isEmpty)
     }
 
     @Test func barProfileCustomItemOrderSortingAndLegacyDecode() throws {
@@ -3140,5 +3120,155 @@ struct DouhuaBarCoreTests {
             ownBundleID: "com.douhuabar.app"
         )
         #expect(yields.contains("com.example.leftA"))
+    }
+
+    @Test("MenuBarPlatformStrategy splits legacy window-watched vs modern scene-hosted cadence")
+    func platformStrategyResolution() {
+        let legacy = MenuBarPlatformStrategy.resolve(osMajorVersion: 15, isMenuBarClientCoreAvailable: false)
+        #expect(legacy.usesModernSceneHostedMenuBar == false)
+        #expect(legacy.shouldMonitorLayer25WindowList == true)
+        #expect(legacy.emptyAXCacheTTL == 65.0)
+        #expect(legacy.idleFullScanIntervalMs == 60_000)
+        #expect(legacy.fallbackIdleScanSkipWindow == 58.0)
+
+        let tahoe = MenuBarPlatformStrategy.resolve(osMajorVersion: 26, isMenuBarClientCoreAvailable: false)
+        #expect(tahoe.usesModernSceneHostedMenuBar == true)
+        #expect(tahoe.shouldMonitorLayer25WindowList == false)
+        #expect(tahoe.emptyAXCacheTTL == 28.0)
+        #expect(tahoe.idleFullScanIntervalMs == 30_000)
+        #expect(tahoe.fallbackIdleScanSkipWindow == 28.0)
+
+        let coreAvailable = MenuBarPlatformStrategy.resolve(osMajorVersion: 15, isMenuBarClientCoreAvailable: true)
+        #expect(coreAvailable.usesModernSceneHostedMenuBar == true)
+        #expect(coreAvailable.shouldMonitorLayer25WindowList == false)
+    }
+
+    @Test("BundleIdentityMatcher rejects 4-segment sibling collisions and matches direct helpers")
+    func bundleIdentityMatcherStrictness() {
+        #expect(BundleIdentityMatcher.areRelated("com.google.GeminiMacOS.launcher", "com.google.GeminiMacOS") == true)
+        #expect(BundleIdentityMatcher.areRelated("com.electron.lark.helper", "com.electron.lark") == true)
+        #expect(BundleIdentityMatcher.areRelated("com.bjango.istatmenus.status", "com.bjango.istatmenus") == true)
+        #expect(BundleIdentityMatcher.areRelated("com.microsoft.wdav.tray", "com.microsoft.wdav") == true)
+        #expect(BundleIdentityMatcher.areRelated("com.electron.lark.helper", "com.electron.lark.helper.renderer") == true)
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "com.google.GeminiMacOS.launcher") == "com.google.GeminiMacOS")
+        #expect(BundleIdentityMatcher.parentBundleIdentifier(for: "io.github.author.AppA") == nil)
+
+        #expect(BundleIdentityMatcher.areRelated("io.github.author.AppA", "io.github.author.AppB") == false)
+        #expect(BundleIdentityMatcher.areRelated("com.jetbrains.intellij.ce", "com.jetbrains.pycharm.ce") == false)
+        #expect(BundleIdentityMatcher.areRelated("at.obdev.littlesnitch.agent", "at.obdev.littlesnitch.networkmonitor") == false)
+        #expect(BundleIdentityMatcher.areRelated("com.apple.iWork.Keynote", "com.apple.iWork.Pages") == false)
+    }
+
+    @Test("Compatibility registry, ShowForUpdates, and planners match bundle IDs case-insensitively")
+    func caseInsensitiveCompatibilityAndPlanners() {
+        #expect(AppCompatibilityRegistry.requiresAssertionSuspensionToReveal(bundleID: "com.setapp.desktopclient") == true)
+        #expect(AppCompatibilityRegistry.isMultiSlotStatusApp(bundleID: "y93tk974at.com.bjango.istatmenus.status.mas") == true)
+        #expect(AppCompatibilityRegistry.prefersPhysicalHIDClick(bundleID: "com.figma.desktop") == true)
+        #expect(AppCompatibilityRegistry.isSpecialIdentityApp(bundleID: "com.google.googledrive") == true)
+        #expect(AppCompatibilityRegistry.isProtectedSystemBundle("com.apple.menubaragent") == true)
+
+        let watchCfg = ShowForUpdatesConfig(isEnabled: true, revealSeconds: 6.0, watchedCanonicalIDs: [])
+        #expect(watchCfg.watches(canonicalID: "com.metacubex.clashx.meta::ClashX") == false)
+        #expect(watchCfg.watches(canonicalID: "com.tencent.lemonmonitor::Lemon") == false)
+
+        let plan = NativeHidingPlanner.computePlan(
+            ownBundleID: "com.DouhuaBar.App",
+            runningBundleIDs: ["com.douhuabar.app", "com.example.hidden"],
+            items: [],
+            savedSections: ["com.example.hidden::Hidden": .hidden],
+            concealHidden: true,
+            concealAlwaysHidden: true,
+            temporaryRevealBundleIDs: [],
+            extraAllowedBundleIDs: ["com.example.allowed"],
+            extraConcealedBundleIDs: ["com.apple.MenuBarAgent", "COM.EXAMPLE.ALLOWED", "com.example.hidden"]
+        )
+        #expect(!plan.concealedBundleIDs.contains("com.apple.MenuBarAgent"))
+        #expect(!plan.concealedBundleIDs.contains("COM.EXAMPLE.ALLOWED"))
+        #expect(plan.concealedBundleIDs.contains("com.example.hidden"))
+    }
+
+    @Test("importSettings rejects empty or malformed bundles and accepts valid exports")
+    func importSettingsStrictValidation() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("douhua-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = PersistenceStore(fileURL: tmpDir.appendingPathComponent("config.v1.json"))
+
+        let emptyJSON = tmpDir.appendingPathComponent("empty.json")
+        try Data("{}".utf8).write(to: emptyJSON)
+        #expect(throws: (any Error).self) {
+            _ = try store.importSettings(from: emptyJSON)
+        }
+
+        let badBundle = tmpDir.appendingPathComponent("bad-bundle.json")
+        try Data("{\"formatVersion\":1,\"settings\":\"corrupt\"}".utf8).write(to: badBundle)
+        #expect(throws: (any Error).self) {
+            _ = try store.importSettings(from: badBundle)
+        }
+
+        let validSettings = DouhuaBarSettings(activeProfileId: BarProfile.defaultProfiles()[0].id, profiles: BarProfile.defaultProfiles())
+        let exportURL = tmpDir.appendingPathComponent("valid-export.json")
+        try store.exportSettings(validSettings, to: exportURL)
+        let imported = try store.importSettings(from: exportURL)
+        #expect(imported.profiles.count == validSettings.profiles.count)
+    }
+
+    @Test("AgentStatusEntry decodes minimal JSON payload with defaults")
+    func agentStatusEntryMinimalDecoding() throws {
+        let raw = Data("{\"id\":\"cli-1\",\"source\":\"Claude\",\"title\":\"Build finished\"}".utf8)
+        let entry = try JSONDecoder().decode(AgentStatusEntry.self, from: raw)
+        #expect(entry.id == "cli-1")
+        #expect(entry.source == "Claude")
+        #expect(entry.title == "Build finished")
+        #expect(entry.state == "info")
+        #expect(entry.focusBundle == "")
+    }
+
+    @Test("MenuBarTitleSanitizer uses word boundaries for telemetry throughput keywords")
+    func telemetryWordBoundaryCheck() {
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Backup 3") == false)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Setup 2") == false)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Group 1") == false)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Up: 120") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("Upload 5") == true)
+        #expect(MenuBarTitleSanitizer.isVolatileTelemetryTitle("下载: 34") == true)
+    }
+
+    @Test("LayoutClassifier pinyin cache and ASCII fast path preserve Chinese & English ranking")
+    func pinyinCacheAndFastPath() {
+        let forms1 = LayoutClassifier.pinyinForms(for: "菜单栏整理")
+        let forms2 = LayoutClassifier.pinyinForms(for: "菜单栏整理")
+        #expect(forms1.full == forms2.full)
+        #expect(forms1.initials == forms2.initials)
+        #expect(forms1.initials == "cdlzl")
+        #expect(LayoutClassifier.fuzzyTextScore(query: "cdl", primary: "菜单栏", corpus: "菜单栏") > 0)
+        #expect(LayoutClassifier.fuzzyTextScore(query: "菜单", primary: "菜单栏", corpus: "菜单栏") == 800)
+        #expect(LayoutClassifier.fuzzyTextScore(query: "wifi", primary: "WiFi", corpus: "WiFi") == 1000)
+    }
+
+    @Test("DiagnosticPrivacyRedactor redacts profile names, triggers, frontmost app, and custom texts")
+    func diagnosticSettingsFullRedaction() {
+        let profile = BarProfile(name: "Secret Client Workspace", itemSections: ["com.acme.secret::Token 123": .hidden])
+        let trigger = AutomationTrigger(
+            name: "Work VPN Call",
+            condition: .frontmostApp(bundleIdentifier: "com.acme.privateapp", appName: "Acme Private"),
+            action: .switchProfile(profileId: profile.id)
+        )
+        var settings = DouhuaBarSettings(activeProfileId: profile.id, profiles: [profile], triggers: [trigger])
+        settings.customMainIconText = "VIP"
+        settings.spacers = [SpacerItemConfig(style: .customText, customText: "Boss")]
+
+        let redacted = DiagnosticPrivacyRedactor.sanitizedSettings(settings, includeRawMenuTitles: false)
+        #expect(!redacted.profiles[0].name.contains("Secret"))
+        #expect(!redacted.triggers[0].name.contains("VPN"))
+        #expect(!redacted.customMainIconText.contains("VIP"))
+        #expect(!redacted.spacers[0].customText.contains("Boss"))
+        if case .frontmostApp(let bid, let appName) = redacted.triggers[0].condition {
+            #expect(!bid.contains("privateapp"))
+            #expect(bid.hasPrefix("bundle:hash:"))
+            #expect(!appName.contains("Acme"))
+        } else {
+            Issue.record("Expected frontmostApp trigger condition")
+        }
     }
 }

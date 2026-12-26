@@ -20,6 +20,9 @@ SWIFT_FLAGS=()
 if [[ "${BARFLOW_DISABLE_SANDBOX:-0}" == "1" || "${DOUHUABAR_DISABLE_SANDBOX:-0}" == "1" ]]; then
     SWIFT_FLAGS+=(--disable-sandbox)
 fi
+if [[ -n "${DOUHUABAR_SCRATCH_PATH:-}" ]]; then
+    SWIFT_FLAGS+=(--scratch-path "$DOUHUABAR_SCRATCH_PATH")
+fi
 
 echo "▶ Building $APP_DISPLAY_NAME (release)..."
 swift build -c release ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
@@ -72,29 +75,60 @@ case "${1:-}" in
     ;;
   quit) open "douhuabar://quit" ;;
   preset)
+    if [[ $# -lt 2 ]]; then
+      echo "Usage: douhua preset <name>" >&2
+      exit 1
+    fi
     shift
     NAME="${1:-}"
-    if [[ "$NAME" == "switch" ]]; then shift; NAME="${1:-}"; fi
-    open "douhuabar://preset?name=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$NAME")"
+    if [[ "$NAME" == "switch" ]]; then
+      if [[ $# -lt 2 ]]; then
+        echo "Usage: douhua preset switch <name>" >&2
+        exit 1
+      fi
+      shift
+      NAME="${1:-}"
+    fi
+    ENCODED_NAME="$(/usr/bin/osascript -l JavaScript -e 'function run(argv) { return encodeURIComponent(argv[0] || ""); }' "$NAME")"
+    open "douhuabar://preset?name=$ENCODED_NAME"
     ;;
   notify)
     shift
-    QUERY=$(python3 - "$@" << 'PY_EOF'
-import sys, urllib.parse
-args = sys.argv[1:]
-params = {}
-i = 0
-while i < len(args):
-    k = args[i]
-    if k.startswith("--") and i + 1 < len(args):
-        key = "focusBundle" if k == "--focus-bundle" else k[2:]
-        params[key] = args[i + 1]
-        i += 2
-    else:
-        i += 1
-print(urllib.parse.urlencode(params))
-PY_EOF
-)
+    PARSED="$(/usr/bin/osascript -l JavaScript - "$@" << 'JXA_EOF'
+function run(argv) {
+  var params = {};
+  for (var i = 0; i < argv.length; i++) {
+    var k = argv[i];
+    if (k.indexOf("--") === 0 && i + 1 < argv.length) {
+      var key = (k === "--focus-bundle") ? "focusBundle" : k.slice(2);
+      params[key] = argv[i + 1];
+      i++;
+    }
+  }
+  var json = JSON.stringify(params);
+  var pairs = [];
+  var keys = Object.keys(params);
+  for (var j = 0; j < keys.length; j++) {
+    var pk = keys[j];
+    pairs.push(encodeURIComponent(pk) + "=" + encodeURIComponent(params[pk]));
+  }
+  return json + "\n" + pairs.join("&");
+}
+JXA_EOF
+)"
+    JSON_PAYLOAD="$(printf '%s' "$PARSED" | /usr/bin/sed -n '1p')"
+    QUERY="$(printf '%s' "$PARSED" | /usr/bin/sed -n '2p')"
+    PRIMARY_SOCK="$HOME/Library/Application Support/DouhuaBar/douhua.sock"
+    FALLBACK_SOCK="/tmp/douhuabar-$(/usr/bin/id -u)/douhua.sock"
+    ACTIVE_SOCK=""
+    if [[ -S "$PRIMARY_SOCK" ]]; then
+      ACTIVE_SOCK="$PRIMARY_SOCK"
+    elif [[ -S "$FALLBACK_SOCK" ]]; then
+      ACTIVE_SOCK="$FALLBACK_SOCK"
+    fi
+    if [[ -n "$ACTIVE_SOCK" && -x /usr/bin/nc ]]; then
+      printf '%s' "$JSON_PAYLOAD" | /usr/bin/nc -w 1 -U "$ACTIVE_SOCK" >/dev/null 2>&1 && exit 0
+    fi
     open "douhuabar://notify?$QUERY"
     ;;
   export)
@@ -237,13 +271,18 @@ SWIFT_EOF
 
 # Auto-detect a stable Code Signing identity so macOS TCC (Accessibility & Screen Recording)
 # preserves permissions across updates instead of invalidating on every ad-hoc rebuild.
-# For public releases (DOUHUABAR_PUBLIC_RELEASE=1), avoid auto-selecting personal Apple Development certs.
+# For public releases (DOUHUABAR_PUBLIC_RELEASE=1), prefer Developer ID Application if installed
+# while avoiding personal Apple Development / local dev certificates.
 SIGN_IDENTITY="${DOUHUABAR_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     if [[ "${DOUHUABAR_PUBLIC_RELEASE:-0}" == "1" ]]; then
-        SIGN_IDENTITY="-"
+        if printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then
+            SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+        else
+            SIGN_IDENTITY="-"
+        fi
     else
-        IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
         if printf '%s\n' "$IDENTITIES" | grep -q '"Douhua Bar Local Dev"'; then
             SIGN_IDENTITY="Douhua Bar Local Dev"
         elif printf '%s\n' "$IDENTITIES" | grep -q '"Developer ID Application:'; then

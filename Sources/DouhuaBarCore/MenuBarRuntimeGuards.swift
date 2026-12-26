@@ -99,14 +99,6 @@ public struct CrowdingDebouncer: Sendable {
             return nil
         }
 
-        // Clearing all overflow bundles (for example after user expands/organizes) bypasses waiting.
-        if proposedBundles.isEmpty {
-            pendingProposal = nil
-            pendingSince = nil
-            lastCommittedAt = now
-            return proposedBundles
-        }
-
         if now < suppressUntil {
             return nil
         }

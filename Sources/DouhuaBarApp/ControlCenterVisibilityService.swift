@@ -39,7 +39,6 @@ final class ControlCenterVisibilityService {
 
     private var temporaryRevealLeases: [UUID: String] = [:]
     private var extraTemporaryRevealBundlesLower: Set<String> = []
-    private var pendingExplicitForceAllowLower: Set<String> = []
     private var globalSuspensionLeases: [UUID: String] = [:]
     private var visibilityJournal: [String: Bool] = [:]
     private var knownAppPathsByBundleLower: [String: String] = [:]
@@ -235,13 +234,6 @@ final class ControlCenterVisibilityService {
         lastAppliedAlwaysShownSet = []
     }
 
-    func enqueueExplicitForceAllow(bundleID: String) {
-        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty, !lower.hasPrefix("com.apple.") else { return }
-        pendingExplicitForceAllowLower.insert(lower)
-        invalidateCachedHiddenState()
-    }
-
     func reconcile(
         desiredHiddenBundles: Set<String>,
         protectedBundles: Set<String>,
@@ -254,7 +246,6 @@ final class ControlCenterVisibilityService {
         let protectedLower = Set(protectedBundles.map { $0.lowercased() })
         extraTemporaryRevealBundlesLower = Set(extraTemporaryRevealBundles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let tempRevealedLower = Set(temporaryRevealLeases.values.map { $0.lowercased() }).union(extraTemporaryRevealBundlesLower)
-        let forceAllowLower = tempRevealedLower.union(pendingExplicitForceAllowLower)
 
         let effectiveHidden: Set<String>
         if !globalSuspensionLeases.isEmpty {
@@ -289,9 +280,8 @@ final class ControlCenterVisibilityService {
         let alwaysShownLower = Set(alwaysShownBundles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let accountedFor = activeConcealedBundleIDs.union(unmatchedHiddenBundleIDs)
         if lastErrorDescription == nil,
-           pendingExplicitForceAllowLower.isEmpty,
            lastAppliedHiddenSet == effectiveHidden,
-           lastAppliedForceAllowSet == forceAllowLower,
+           lastAppliedForceAllowSet == tempRevealedLower,
            lastAppliedProtectedSet == protectedLower,
            lastAppliedAlwaysShownSet == alwaysShownLower,
            effectiveHidden.isSubset(of: accountedFor),
@@ -305,7 +295,7 @@ final class ControlCenterVisibilityService {
             runningAppPathsByBundleLower: mergedAppPaths,
             runningAppExecutablePathsByBundleLower: mergedExecPaths,
             alwaysShownBundles: alwaysShownBundles,
-            forceAllowBundles: forceAllowLower,
+            forceAllowBundles: tempRevealedLower,
             preserveJournalKeysForRestored: preserveJournal
         )
 
@@ -313,7 +303,6 @@ final class ControlCenterVisibilityService {
             return
         }
 
-        pendingExplicitForceAllowLower.removeAll()
         if !applied.changedBundleIDs.isEmpty || applied.didSanitizeKeyElements {
             menuBarPrefs.requestTrailingPositionsNudgeForLiveVisibilityRefresh()
         }
@@ -347,7 +336,9 @@ final class ControlCenterVisibilityService {
         }
 
         let journalBundles = Set(visibilityJournal.keys.filter { !$0.hasPrefix("/") })
-        let forceAllow = journalBundles.union(additionalLower)
+        let forceAllow = Set(activeConcealedBundleIDs.map { $0.lowercased() })
+            .union(additionalLower)
+            .union(journalBundles)
         let mergedAppPaths = mergeKnownPaths(
             RunningAppCache.shared.appPathsByBundleLower,
             allowedKeys: forceAllow,

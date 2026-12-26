@@ -778,7 +778,7 @@ final class NativeAssessmentHidingService {
                 let keyCode = CGKeyCode(truncating: params[1])
                 let rawModifiers = UInt64(truncating: params[2])
                 let flags = CGEventFlags(rawValue: rawModifiers)
-                if keyCode > 0 && keyCode < 256 {
+                if keyCode < 256 {
                     return (keyCode, flags)
                 }
             }
@@ -830,7 +830,12 @@ final class NativeAssessmentHidingService {
         completion: @escaping @Sendable (String?) -> Void
     ) {
         let sel = NSSelectorFromString("activateWithConfiguration:completionHandler:")
-        let imp = assertion.method(for: sel)
+        guard assertion.responds(to: sel),
+              let method = class_getInstanceMethod(type(of: assertion), sel) else {
+            completion("MBAssessmentModeAssertion does not respond to activateWithConfiguration:completionHandler:")
+            return
+        }
+        let imp = method_getImplementation(method)
         typealias ActivateFn = @convention(c) (
             NSObject,
             Selector,

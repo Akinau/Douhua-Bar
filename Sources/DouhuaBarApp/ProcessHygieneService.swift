@@ -11,35 +11,46 @@ final class ProcessHygieneService {
         clickCounts: [String: Int]
     ) -> [ProcessHygieneMetrics] {
         var seenGroups = Set<String>()
+        var seenPIDs = Set<Int32>()
         var results: [ProcessHygieneMetrics] = []
         let runningApps = NSWorkspace.shared.runningApplications
 
         for item in items {
             let pid = item.pid
-            guard pid > 0 else { continue }
+            guard pid > 0, !seenPIDs.contains(pid) else { continue }
 
             // Skip essential macOS system processes from bloatware listing.
             if item.isSystemItem || item.bundleIdentifier.lowercased().hasPrefix("com.apple.") {
                 continue
             }
 
-            let groupKey = item.bundleIdentifier.isEmpty
+            let rawLower = item.bundleIdentifier.lowercased()
+            let baseLower = BundleIdentityMatcher.parentBundleIdentifier(for: item.bundleIdentifier)?.lowercased() ?? rawLower
+            let groupKey = baseLower.isEmpty
                 ? "pid::\(pid)"
-                : "bundle::\(item.bundleIdentifier.lowercased())"
+                : "family::\(baseLower)"
             guard seenGroups.insert(groupKey).inserted else { continue }
 
             var familyPIDs = Set<Int32>([pid])
-            if !item.bundleIdentifier.isEmpty {
-                let targetLower = item.bundleIdentifier.lowercased()
+            var displayPID = pid
+            var displayName = item.ownerName
+            var displayBundleID = item.bundleIdentifier
+            if !baseLower.isEmpty {
                 for app in runningApps {
                     let appPID = app.processIdentifier
                     guard appPID > 0, let appBid = app.bundleIdentifier, !appBid.isEmpty else { continue }
                     let appLower = appBid.lowercased()
-                    if appLower == targetLower || BundleIdentityMatcher.areRelated(targetLower, appLower) {
+                    if appLower == baseLower || appLower == rawLower || BundleIdentityMatcher.isDirectCompanionHelper(baseLower, appLower) {
                         familyPIDs.insert(appPID)
+                        if appLower == baseLower && rawLower != baseLower {
+                            displayPID = appPID
+                            displayName = app.localizedName ?? displayName
+                            displayBundleID = appBid
+                        }
                     }
                 }
             }
+            seenPIDs.formUnion(familyPIDs)
 
             var totalMemoryMB = 0.0
             var totalCPUSeconds = 0.0
@@ -50,14 +61,18 @@ final class ProcessHygieneService {
             }
 
             let appClicks = items
-                .filter { familyPIDs.contains($0.pid) || (!item.bundleIdentifier.isEmpty && $0.bundleIdentifier.lowercased() == item.bundleIdentifier.lowercased()) }
+                .filter { candidate in
+                    familyPIDs.contains(candidate.pid)
+                        || (!baseLower.isEmpty && (candidate.bundleIdentifier.lowercased() == baseLower
+                            || BundleIdentityMatcher.isDirectCompanionHelper(baseLower, candidate.bundleIdentifier)))
+                }
                 .reduce(0) { $0 + (clickCounts[$1.key.canonicalID] ?? 0) }
 
             results.append(
                 ProcessHygieneMetrics(
-                    pid: pid,
-                    appName: item.ownerName,
-                    bundleIdentifier: item.bundleIdentifier,
+                    pid: displayPID,
+                    appName: displayName,
+                    bundleIdentifier: displayBundleID,
                     memoryMB: totalMemoryMB,
                     cpuSeconds: totalCPUSeconds,
                     clickCount: appClicks
@@ -70,7 +85,11 @@ final class ProcessHygieneService {
 
     func terminateApp(pid: Int32, bundleIdentifier: String? = nil) -> Bool {
         let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
-        let targetBundle = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawTarget = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetFamilyRoot = rawTarget.flatMap { bid -> String? in
+            guard !bid.isEmpty else { return nil }
+            return BundleIdentityMatcher.parentBundleIdentifier(for: bid)?.lowercased() ?? bid
+        }
         var didTerminateAny = false
 
         if let target = NSRunningApplication(processIdentifier: pid) {
@@ -80,12 +99,19 @@ final class ProcessHygieneService {
             }
         }
 
-        if let targetBundle,
-           !targetBundle.isEmpty,
-           targetBundle != ownBundle,
-           !targetBundle.hasPrefix("com.apple.") {
+        if let targetFamilyRoot,
+           !targetFamilyRoot.isEmpty,
+           targetFamilyRoot != ownBundle,
+           !targetFamilyRoot.hasPrefix("com.apple.") {
             for app in NSWorkspace.shared.runningApplications where app.processIdentifier != pid {
-                if app.bundleIdentifier?.lowercased() == targetBundle {
+                guard let appBid = app.bundleIdentifier?.lowercased(),
+                      appBid != ownBundle,
+                      !appBid.hasPrefix("com.apple.") else {
+                    continue
+                }
+                if appBid == targetFamilyRoot
+                    || appBid == rawTarget
+                    || BundleIdentityMatcher.isDirectCompanionHelper(appBid, targetFamilyRoot) {
                     didTerminateAny = app.terminate() || didTerminateAny
                 }
             }

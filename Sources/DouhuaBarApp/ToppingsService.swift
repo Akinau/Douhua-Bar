@@ -14,12 +14,14 @@ final class ToppingsService {
 
     /// Fired whenever an actionable live notification arrives (socket, URL, test, or newly started dev port).
     @ObservationIgnored var onLiveNotificationArrived: ((AgentStatusEntry) -> Void)?
+    @ObservationIgnored var currentL10n: L10n = L10n(language: .system)
 
     private var pushedAgentEntries: [AgentStatusEntry] = []
     private var knownDevPorts: [Int: DevPortInfo] = [:]
     private var knownCLIAgents: [String: AgentStatusEntry] = [:]
     private var dismissedAutoIDs: Set<String> = []
-    private var activeLongBuildTasks: [Int32: (label: String, startedAt: Date)] = [:]
+    private var activeLongBuildTasks: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)] = [:]
+    private var buildWatchTimer: Timer?
     private var hasCompletedInitialPortBaseline = false
     private var isAIAgentHubEnabled = false
     private var isScanningPorts = false
@@ -51,8 +53,11 @@ final class ToppingsService {
     }
 
     private var socketFD: Int32 = -1
+    private var activeSocketPath: String?
     private var socketReadSource: DispatchSourceRead?
     private let socketQueue = DispatchQueue(label: "com.douhuabar.toppings.socket", qos: .utility)
+    private let socketClientQueue = DispatchQueue(label: "com.douhuabar.toppings.socket.clients", qos: .utility, attributes: .concurrent)
+    private let socketClientSemaphore = DispatchSemaphore(value: 4)
     @ObservationIgnored private var activeAlertSound: NSSound?
 
     /// Dynamically discovers installed macOS system sounds in /System/Library/Sounds.
@@ -114,10 +119,20 @@ final class ToppingsService {
         }
     }
 
-    var socketURL: URL {
+    var primarySocketURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport
             .appendingPathComponent("DouhuaBar", isDirectory: true)
+            .appendingPathComponent("douhua.sock", isDirectory: false)
+    }
+
+    var socketURL: URL {
+        let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        let primary = primarySocketURL
+        if primary.path.utf8CString.count <= maxSunPath {
+            return primary
+        }
+        return URL(fileURLWithPath: "/tmp/douhuabar-\(getuid())", isDirectory: true)
             .appendingPathComponent("douhua.sock", isDirectory: false)
     }
 
@@ -148,11 +163,15 @@ final class ToppingsService {
             added += 1
         }
         if added > 0 {
+            let l10n = currentL10n
+            let msg = added == 1
+                ? l10n.fileStagedSingle(urls.first?.lastPathComponent ?? "file")
+                : l10n.fileStagedCount(added)
             onLiveNotificationArrived?(AgentStatusEntry(
                 id: "file.\(Int(Date().timeIntervalSince1970))",
-                source: "暂存豆花碗",
+                source: l10n.fileDropBowlSource,
                 state: "info",
-                title: added == 1 ? "已暂存 \(urls.first?.lastPathComponent ?? "文件")" : "已暂存 \(added) 个文件",
+                title: msg,
                 focusBundle: ""
             ))
         }
@@ -211,7 +230,7 @@ final class ToppingsService {
             id: "test.\(Int(Date().timeIntervalSince1970))",
             source: "Douhua Live",
             state: "approval",
-            title: "AI Agent 任务完成 · 等待确认",
+            title: currentL10n.testAgentNoticeTitle,
             focusBundle: ""
         )
         upsertAgentStatus(entry, notifyUser: true)
@@ -277,14 +296,17 @@ final class ToppingsService {
             let buildProcs = processScan.buildTasks
             await MainActor.run {
                 guard let self else { return }
+                if self.portScanGeneration == scanGeneration {
+                    self.isScanningPorts = false
+                    self.devPortScanTask = nil
+                }
                 guard !Task.isCancelled,
                       self.isAIAgentHubEnabled,
                       self.portScanGeneration == scanGeneration else {
                     return
                 }
-                self.isScanningPorts = false
-                self.devPortScanTask = nil
                 let now = Date()
+                let l10n = self.currentL10n
 
                 let currentPortsByNum = Dictionary(uniqueKeysWithValues: ports.map { ($0.port, $0) })
                 let currentCLIByID = Dictionary(uniqueKeysWithValues: cliAgents.map { ($0.id, $0) })
@@ -296,7 +318,7 @@ final class ToppingsService {
                             id: "port.open.\(String(portInfo.port))",
                             source: "Dev Server",
                             state: "done",
-                            title: ":\(String(portInfo.port)) \(portInfo.processName) 已启动",
+                            title: l10n.devServerStartedTitle(portInfo.port, portInfo.processName),
                             focusBundle: ""
                         )
                         self.upsertAgentStatus(notice, notifyUser: true)
@@ -313,7 +335,7 @@ final class ToppingsService {
                             id: "agent.start.\(agent.id)",
                             source: agent.source,
                             state: "running",
-                            title: "\(agent.source) 会话已启动",
+                            title: l10n.cliAgentSessionStartedTitle(agent.source),
                             focusBundle: agent.focusBundle
                         )
                         self.upsertAgentStatus(startNotice, notifyUser: true)
@@ -326,36 +348,20 @@ final class ToppingsService {
                             id: "agent.done.\(oldID).\(Int(now.timeIntervalSince1970))",
                             source: oldAgent.source,
                             state: "approval",
-                            title: "\(oldAgent.source) 任务已结束 · 请查看终端",
+                            title: l10n.cliAgentSessionFinishedTitle(oldAgent.source),
                             focusBundle: oldAgent.focusBundle
                         )
                         self.upsertAgentStatus(doneNotice, notifyUser: true)
                     }
 
-                    // 3. Long-running local build / test commands (>= 8s) finishing -> notify user automatically!
-                    let currentBuildPIDs = Set(buildProcs.keys)
-                    for (pid, info) in self.activeLongBuildTasks where !currentBuildPIDs.contains(pid) {
-                        let elapsed = Int(now.timeIntervalSince(info.startedAt))
-                        if elapsed >= 8 {
-                            let buildNotice = AgentStatusEntry(
-                                id: "build.done.\(String(pid))",
-                                source: info.label,
-                                state: "done",
-                                title: "\(info.label) 构建/任务已完成 (\(String(elapsed))s)",
-                                focusBundle: ""
-                            )
-                            self.upsertAgentStatus(buildNotice, notifyUser: true)
-                        }
-                        self.activeLongBuildTasks.removeValue(forKey: pid)
-                    }
-                    for (pid, label) in buildProcs where self.activeLongBuildTasks[pid] == nil {
-                        self.activeLongBuildTasks[pid] = (label, now)
-                    }
+                    // 3. Long-running local build / test commands (>= 8s) using real kernel start timestamps.
+                    self.reconcileTrackedBuildTasks(latestBuildProcs: buildProcs, now: now)
                 } else {
                     self.hasCompletedInitialPortBaseline = true
-                    for (pid, label) in buildProcs {
-                        self.activeLongBuildTasks[pid] = (label, now)
+                    for (pid, procInfo) in buildProcs {
+                        self.activeLongBuildTasks[pid] = (procInfo.label, procInfo.startedAt, procInfo.startTvSec)
                     }
+                    self.reconcileBuildWatchTimer()
                 }
 
                 self.knownDevPorts = currentPortsByNum
@@ -378,10 +384,119 @@ final class ToppingsService {
         }
     }
 
-    func openPortInBrowser(_ port: Int) {
-        if let url = URL(string: "http://127.0.0.1:\(String(port))") {
-            NSWorkspace.shared.open(url)
+    private func reconcileTrackedBuildTasks(
+        latestBuildProcs: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)],
+        now: Date
+    ) {
+        let l10n = currentL10n
+        for (pid, info) in Array(activeLongBuildTasks) {
+            let stillSameProcess: Bool
+            if let live = latestBuildProcs[pid], live.startTvSec == info.startTvSec {
+                stillSameProcess = true
+            } else {
+                stillSameProcess = false
+            }
+            if !stillSameProcess {
+                let elapsed = Int(now.timeIntervalSince(info.startedAt))
+                if elapsed >= 8 && elapsed <= 14_400 {
+                    let buildNotice = AgentStatusEntry(
+                        id: "build.done.\(String(pid))",
+                        source: info.label,
+                        state: "done",
+                        title: l10n.buildTaskFinishedTitle(info.label, elapsed),
+                        focusBundle: ""
+                    )
+                    upsertAgentStatus(buildNotice, notifyUser: true)
+                }
+                activeLongBuildTasks.removeValue(forKey: pid)
+            }
         }
+        for (pid, procInfo) in latestBuildProcs where activeLongBuildTasks[pid] == nil {
+            activeLongBuildTasks[pid] = (procInfo.label, procInfo.startedAt, procInfo.startTvSec)
+        }
+        reconcileBuildWatchTimer()
+    }
+
+    private func reconcileBuildWatchTimer() {
+        guard isAIAgentHubEnabled, !activeLongBuildTasks.isEmpty else {
+            buildWatchTimer?.invalidate()
+            buildWatchTimer = nil
+            return
+        }
+        guard buildWatchTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.checkTrackedBuildPIDs()
+            }
+        }
+        timer.tolerance = 0.5
+        buildWatchTimer = timer
+    }
+
+    private func checkTrackedBuildPIDs() {
+        guard isAIAgentHubEnabled, !activeLongBuildTasks.isEmpty else {
+            reconcileBuildWatchTimer()
+            return
+        }
+        let now = Date()
+        let l10n = currentL10n
+        for (pid, info) in Array(activeLongBuildTasks) {
+            let currentStart = Self.processKernelStartTime(pid: pid)
+            let isSameRunningProcess = (currentStart?.startTvSec == info.startTvSec)
+            if !isSameRunningProcess {
+                let elapsed = Int(now.timeIntervalSince(info.startedAt))
+                // Short-lived CLI calls (e.g. `cargo --version`) finish well under 8s and are silently ignored.
+                if elapsed >= 8 && elapsed <= 14_400 {
+                    let buildNotice = AgentStatusEntry(
+                        id: "build.done.\(String(pid))",
+                        source: info.label,
+                        state: "done",
+                        title: l10n.buildTaskFinishedTitle(info.label, elapsed),
+                        focusBundle: ""
+                    )
+                    upsertAgentStatus(buildNotice, notifyUser: true)
+                }
+                activeLongBuildTasks.removeValue(forKey: pid)
+            }
+        }
+        reconcileBuildWatchTimer()
+    }
+
+    nonisolated private static func processKernelStartTime(pid: Int32) -> (startedAt: Date, startTvSec: UInt64)? {
+        var bsd = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, expectedSize)
+        guard ret == expectedSize, bsd.pbi_start_tvsec > 0 else { return nil }
+        let ts = TimeInterval(bsd.pbi_start_tvsec) + TimeInterval(bsd.pbi_start_tvusec) / 1_000_000.0
+        return (Date(timeIntervalSince1970: ts), bsd.pbi_start_tvsec)
+    }
+
+    nonisolated static func isSafeHTTPBrowserPort(port: Int, processName: String) -> Bool {
+        let nonHTTPPorts: Set<Int> = [
+            3306, 5432, 5672, 6379, 6380, 9042, 11211, 27017, 27018
+        ]
+        if nonHTTPPorts.contains(port) {
+            return false
+        }
+        let cleaned = processName
+            .replacingOccurrences(of: "\\x20", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let nonHTTPProcesses = [
+            "redis", "valkey", "postgres", "postmaste", "mysqld", "mariadbd", "mongod", "memcached"
+        ]
+        for token in nonHTTPProcesses where cleaned.hasPrefix(token) {
+            return false
+        }
+        return true
+    }
+
+    func openPortInBrowser(_ port: Int, processName: String = "") {
+        guard Self.isSafeHTTPBrowserPort(port: port, processName: processName),
+              let url = URL(string: "http://127.0.0.1:\(String(port))") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     func confirmAndReleasePort(_ portInfo: DevPortInfo, l10n: L10n) {
@@ -483,7 +598,7 @@ final class ToppingsService {
             "mongod", "minio", "ollama", "llama", "vllm", "lmstudio",
             "jupyter", "ipython", "streamlit", "gradio", "storybook"
         ]
-        for token in devRuntimeTokens where cleaned.contains(token) {
+        for token in devRuntimeTokens where cleaned == token || (token.count >= 4 && cleaned.hasPrefix(token)) {
             return true
         }
 
@@ -577,7 +692,10 @@ final class ToppingsService {
         return entries
     }
 
-    nonisolated private static func scanDarwinProcessesForAgentsAndBuilds() -> (cliAgents: [AgentStatusEntry], buildTasks: [Int32: String]) {
+    nonisolated private static func scanDarwinProcessesForAgentsAndBuilds() -> (
+        cliAgents: [AgentStatusEntry],
+        buildTasks: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)]
+    ) {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return ([], [:]) }
 
@@ -612,7 +730,7 @@ final class ToppingsService {
         ]
 
         var found: [AgentStatusEntry] = []
-        var buildTasks: [Int32: String] = [:]
+        var buildTasks: [Int32: (label: String, startedAt: Date, startTvSec: UInt64)] = [:]
         var seenSources = Set<String>()
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
 
@@ -638,17 +756,34 @@ final class ToppingsService {
                 )
             }
 
-            if let buildLabel = trackedBuildBinaries[baseName] {
-                buildTasks[pid] = buildLabel
+            if let buildLabel = trackedBuildBinaries[baseName],
+               let startInfo = processKernelStartTime(pid: pid) {
+                buildTasks[pid] = (buildLabel, startInfo.startedAt, startInfo.startTvSec)
             }
         }
         return (found, buildTasks)
     }
 
+    private enum SocketCommand: Sendable {
+        case upsert(AgentStatusEntry)
+        case dismiss(String)
+    }
+
     private func startSocketServerIfNeeded() {
         guard socketReadSource == nil else { return }
-        let sockPath = socketURL.path
-        try? FileManager.default.createDirectory(at: socketURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let targetURL = socketURL
+        let dirURL = targetURL.deletingLastPathComponent()
+        let dirPath = dirURL.path
+        let sockPath = targetURL.path
+
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var dirStat = stat()
+        guard Darwin.lstat(dirPath, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == getuid() else {
+            return
+        }
+        _ = Darwin.chmod(dirPath, 0o700)
         Darwin.unlink(sockPath)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -675,21 +810,47 @@ final class ToppingsService {
                 Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard bindRes == 0, Darwin.listen(fd, 8) == 0 else {
+        guard bindRes == 0 else {
             Darwin.close(fd)
             return
         }
         _ = Darwin.chmod(sockPath, 0o600)
+        guard Darwin.listen(fd, 8) == 0 else {
+            Darwin.unlink(sockPath)
+            Darwin.close(fd)
+            return
+        }
         _ = Darwin.fcntl(fd, F_SETFL, O_NONBLOCK)
         socketFD = fd
+        activeSocketPath = sockPath
 
         let listenFD = fd
+        let clientQueue = socketClientQueue
+        let clientSem = socketClientSemaphore
         let src = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: socketQueue)
         src.setEventHandler { [weak self] in
-            if let entry = Self.acceptSocketConnectionOffMain(listenFD: listenFD) {
-                Task { @MainActor [weak self] in
-                    guard let self, self.isAIAgentHubEnabled else { return }
-                    self.upsertAgentStatus(entry, notifyUser: true, allowExternalFocusBundle: false)
+            while true {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 { break }
+                guard clientSem.wait(timeout: .now()) == .success else {
+                    Darwin.close(clientFD)
+                    continue
+                }
+                clientQueue.async { [weak self] in
+                    defer {
+                        Darwin.close(clientFD)
+                        clientSem.signal()
+                    }
+                    guard let command = Self.readSocketCommand(clientFD: clientFD) else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isAIAgentHubEnabled else { return }
+                        switch command {
+                        case .upsert(let entry):
+                            self.upsertAgentStatus(entry, notifyUser: true, allowExternalFocusBundle: true)
+                        case .dismiss(let id):
+                            self.dismissAgentStatus(id: id)
+                        }
+                    }
                 }
             }
         }
@@ -700,20 +861,15 @@ final class ToppingsService {
         socketReadSource = src
     }
 
-    private nonisolated static func acceptSocketConnectionOffMain(listenFD: Int32) -> AgentStatusEntry? {
-        guard listenFD >= 0 else { return nil }
-        let client = Darwin.accept(listenFD, nil, nil)
-        guard client >= 0 else { return nil }
-        defer { Darwin.close(client) }
-
-        let flags = Darwin.fcntl(client, F_GETFL)
+    private nonisolated static func readSocketCommand(clientFD: Int32) -> SocketCommand? {
+        let flags = Darwin.fcntl(clientFD, F_GETFL)
         if flags >= 0 {
-            _ = Darwin.fcntl(client, F_SETFL, flags & ~O_NONBLOCK)
+            _ = Darwin.fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
         }
 
         var timeout = timeval(tv_sec: 0, tv_usec: 200_000)
         _ = withUnsafePointer(to: &timeout) { ptr in
-            Darwin.setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+            Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
         }
 
         var payload = Data()
@@ -721,13 +877,23 @@ final class ToppingsService {
         let deadlineNs = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
         while payload.count < 65_536 {
             guard DispatchTime.now().uptimeNanoseconds < deadlineNs else { return nil }
-            let n = Darwin.read(client, &buf, buf.count)
+            let n = Darwin.read(clientFD, &buf, buf.count)
             if n == 0 { break }
             if n < 0 { return nil }
             payload.append(contentsOf: buf[0..<n])
         }
         guard !payload.isEmpty else { return nil }
-        return try? JSONDecoder().decode(AgentStatusEntry.self, from: payload)
+        struct DismissProbe: Decodable {
+            let dismiss: String?
+        }
+        if let dismissID = (try? JSONDecoder().decode(DismissProbe.self, from: payload))?.dismiss,
+           !dismissID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .dismiss(dismissID)
+        }
+        guard let entry = try? JSONDecoder().decode(AgentStatusEntry.self, from: payload) else {
+            return nil
+        }
+        return .upsert(entry)
     }
 
     private func startDevPortMonitorIfNeeded() {
@@ -757,6 +923,8 @@ final class ToppingsService {
         isScanningPorts = false
         devPortMonitorTimer?.invalidate()
         devPortMonitorTimer = nil
+        buildWatchTimer?.invalidate()
+        buildWatchTimer = nil
         if let src = socketReadSource {
             socketReadSource = nil
             socketFD = -1
@@ -765,6 +933,11 @@ final class ToppingsService {
             Darwin.close(socketFD)
             socketFD = -1
         }
+        if let activeSocketPath {
+            Darwin.unlink(activeSocketPath)
+            self.activeSocketPath = nil
+        }
+        try? FileManager.default.removeItem(at: primarySocketURL)
         try? FileManager.default.removeItem(at: socketURL)
         hasCompletedInitialPortBaseline = false
         knownDevPorts.removeAll()

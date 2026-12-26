@@ -870,11 +870,12 @@ final class StatusBarSeparatorEngine: NSObject {
     }
 
     @objc private func handleDividerClicked(_ sender: Any?) {
-        showContextMenu()
+        showContextMenu(from: sender as? NSStatusBarButton)
     }
 
-    private func showContextMenu() {
+    private func showContextMenu(from anchorButton: NSStatusBarButton? = nil) {
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
         let toggleTitle = currentMode == .collapsed ? l10n.menuRevealHidden : l10n.menuCollapseHidden
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleHidden), keyEquivalent: "")
@@ -1004,10 +1005,19 @@ final class StatusBarSeparatorEngine: NSObject {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        if let button = mainToggleItem?.button {
-            mainToggleItem?.menu = menu
+        if let anchorButton, anchorButton.window != nil {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchorButton)
+        } else if let mainItem = mainToggleItem, mainItem.isVisible, let button = mainItem.button {
+            mainItem.menu = menu
             button.performClick(nil)
-            mainToggleItem?.menu = nil
+            mainItem.menu = nil
+        } else {
+            let candidates: [NSStatusItem?] = [hiddenDividerItem, alwaysHiddenDividerItem] + spacerItems.values.map(Optional.some)
+            if let fallbackButton = candidates.compactMap({ $0 }).first(where: { $0.isVisible && $0.button?.window != nil })?.button {
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: fallbackButton)
+            } else {
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            }
         }
     }
 

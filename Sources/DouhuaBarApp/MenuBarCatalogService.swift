@@ -56,24 +56,62 @@ private struct DiskHydrationItem: @unchecked Sendable {
     let pixelHash: UInt64
 }
 
-private actor MenuBarAXScannerActor {
+private final class MenuBarAXScanner: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.douhuabar.ax.scanner", qos: .userInitiated)
     private var axAppElementCache: [Int32: AXUIElement] = [:]
 
     func invalidate(pid: Int32? = nil) {
-        if let pid {
-            axAppElementCache.removeValue(forKey: pid)
-        } else {
-            axAppElementCache.removeAll()
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let pid {
+                self.axAppElementCache.removeValue(forKey: pid)
+            } else {
+                self.axAppElementCache.removeAll()
+            }
         }
     }
 
     func invalidate(pids: Set<Int32>) {
-        for pid in pids {
-            axAppElementCache.removeValue(forKey: pid)
+        queue.async { [weak self] in
+            guard let self else { return }
+            for pid in pids {
+                self.axAppElementCache.removeValue(forKey: pid)
+            }
         }
     }
 
     func readRawWindowsAndExtras(
+        targets: [AXScanTarget],
+        onlyPIDs: Set<Int32>?,
+        ownWindowNumbers: Set<UInt32>,
+        myPID: Int32,
+        myBundleID: String?,
+        alwaysScannedBundleCheck: Set<Int32>,
+        knownOrSavedPIDs: Set<Int32>,
+        emptySkipPIDs: Set<Int32>
+    ) async -> (serverIDs: Set<UInt32>, rawWindows: [RawWindowSnapshot], extrasByPID: [Int32: AXExtrasScanResult]) {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: ([], [], [:]))
+                    return
+                }
+                let result = self.readRawWindowsAndExtrasSync(
+                    targets: targets,
+                    onlyPIDs: onlyPIDs,
+                    ownWindowNumbers: ownWindowNumbers,
+                    myPID: myPID,
+                    myBundleID: myBundleID,
+                    alwaysScannedBundleCheck: alwaysScannedBundleCheck,
+                    knownOrSavedPIDs: knownOrSavedPIDs,
+                    emptySkipPIDs: emptySkipPIDs
+                )
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private func readRawWindowsAndExtrasSync(
         targets: [AXScanTarget],
         onlyPIDs: Set<Int32>?,
         ownWindowNumbers: Set<UInt32>,
@@ -127,17 +165,17 @@ private actor MenuBarAXScannerActor {
                     && emptySkipPIDs.contains(target.pid) {
                     continue
                 }
-                extrasByPID[target.pid] = readExtras(for: target.pid, isMenuBarAgent: target.isMenuBarAgent)
+                extrasByPID[target.pid] = readExtrasSync(for: target.pid, isMenuBarAgent: target.isMenuBarAgent)
             }
             for snap in snapshots where extrasByPID[snap.pid] == nil {
                 if let onlyPIDs, !onlyPIDs.contains(snap.pid) { continue }
-                extrasByPID[snap.pid] = readExtras(for: snap.pid, isMenuBarAgent: snap.bundleIdentifier == "com.apple.MenuBarAgent")
+                extrasByPID[snap.pid] = readExtrasSync(for: snap.pid, isMenuBarAgent: snap.bundleIdentifier == "com.apple.MenuBarAgent")
             }
         }
         return (merged.serverIDs, snapshots, extrasByPID)
     }
 
-    func readExtras(for pid: Int32, isMenuBarAgent: Bool = false) -> AXExtrasScanResult {
+    private func readExtrasSync(for pid: Int32, isMenuBarAgent: Bool = false) -> AXExtrasScanResult {
         let appAX: AXUIElement
         if let cached = axAppElementCache[pid] {
             appAX = cached
@@ -150,12 +188,20 @@ private actor MenuBarAXScannerActor {
         return MenuBarCatalogService.readAXExtrasMenuBarStatic(appAX: appAX, isMenuBarAgent: isMenuBarAgent)
     }
 
-    func readExtrasBatch(for pids: [Int32]) -> [Int32: [AXMenuBarChildSendable]] {
-        var out: [Int32: [AXMenuBarChildSendable]] = [:]
-        for pid in pids {
-            out[pid] = readExtras(for: pid, isMenuBarAgent: false).children
+    func readExtrasBatch(for pids: [Int32]) async -> [Int32: [AXMenuBarChildSendable]] {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: [:])
+                    return
+                }
+                var out: [Int32: [AXMenuBarChildSendable]] = [:]
+                for pid in pids {
+                    out[pid] = self.readExtrasSync(for: pid, isMenuBarAgent: false).children
+                }
+                continuation.resume(returning: out)
+            }
         }
-        return out
     }
 }
 
@@ -440,8 +486,13 @@ final class MenuBarCatalogService {
     private let phase2MissCooldownTTL: TimeInterval = 60.0
     private var knownEmptyAXUntilByPID: [Int32: Date] = [:]
     private var knownMenuBarBundleIDs: Set<String> = []
-    private let emptyAXCacheTTL: TimeInterval = 65.0
-    private let axScanner = MenuBarAXScannerActor()
+    private var emptyAXCacheTTL: TimeInterval {
+        MenuBarPlatformStrategy.resolve(
+            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+            isMenuBarClientCoreAvailable: NativeAssessmentHidingService.isAvailable
+        ).emptyAXCacheTTL
+    }
+    private let axScanner = MenuBarAXScanner()
     private let diskIOQueue = DispatchQueue(label: "com.douhuabar.iconcache.disk", qos: .utility)
     private var captureGenerationGate = GenerationGate()
     private var diskIndex: [String: DiskGlyphMeta] = [:]
@@ -472,20 +523,14 @@ final class MenuBarCatalogService {
         } else {
             knownEmptyAXUntilByPID.removeAll()
         }
-        let scanner = axScanner
-        Task {
-            await scanner.invalidate(pid: pid)
-        }
+        axScanner.invalidate(pid: pid)
     }
 
     func invalidateKnownEmptyPIDs(for pids: Set<Int32>) {
         for pid in pids {
             knownEmptyAXUntilByPID.removeValue(forKey: pid)
         }
-        let scanner = axScanner
-        Task {
-            await scanner.invalidate(pids: pids)
-        }
+        axScanner.invalidate(pids: pids)
     }
 
     func invalidateCaptureGeneration() {
@@ -1580,7 +1625,20 @@ final class MenuBarCatalogService {
         isCapturingSnapshots = true
         defer { isCapturingSnapshots = false }
 
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let currentScreens = NSScreen.screens
+        let fallbackScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        func scale(for scDisplay: SCDisplay) -> CGFloat {
+            Self.backingScale(for: scDisplay, screens: currentScreens, fallback: fallbackScale)
+        }
+        func scale(forQuartzRect rect: CGRect, displays: [SCDisplay]) -> CGFloat {
+            if let display = displays.first(where: { $0.frame.intersects(rect) }) {
+                return scale(for: display)
+            }
+            if let screen = ScreenMenuBarBounds.quartzScreen(for: rect, in: currentScreens) {
+                return screen.backingScaleFactor
+            }
+            return fallbackScale
+        }
         let cacheDir = iconCacheDir
         let overflowRefs = overflowReferenceMasks
         let overflowFrames = lastOverflowIndicatorFrames
@@ -1696,8 +1754,9 @@ final class MenuBarCatalogService {
                 let config = SCStreamConfiguration()
                 let wPt = max(4.0, scWindow.frame.width)
                 let hPt = max(4.0, scWindow.frame.height)
-                config.width = max(4, Int(wPt * scale))
-                config.height = max(4, Int(hPt * scale))
+                let winScale = scale(forQuartzRect: scWindow.frame, displays: shareable.displays)
+                config.width = max(4, Int(wPt * winScale))
+                config.height = max(4, Int(hPt * winScale))
                 config.showsCursor = false
                 config.capturesAudio = false
                 config.ignoreShadowsSingleWindow = true
@@ -1772,9 +1831,10 @@ final class MenuBarCatalogService {
 
                 let filter = SCContentFilter(display: display, excludingWindows: excludedOwnWindows)
                 let config = SCStreamConfiguration()
+                let displayScale = scale(for: display)
                 config.sourceRect = CGRect(x: 0, y: 0, width: stripWidthPt, height: stripHeightPt)
-                config.width = max(64, Int(stripWidthPt * scale))
-                config.height = max(32, Int(stripHeightPt * scale))
+                config.width = max(64, Int(stripWidthPt * displayScale))
+                config.height = max(32, Int(stripHeightPt * displayScale))
                 config.showsCursor = false
                 config.capturesAudio = false
 
@@ -1880,8 +1940,9 @@ final class MenuBarCatalogService {
                     let config = SCStreamConfiguration()
                     let wPt = max(16.0, scWindow.frame.width)
                     let hPt = max(16.0, scWindow.frame.height)
-                    config.width = max(16, Int(wPt * scale))
-                    config.height = max(16, Int(hPt * scale))
+                    let winScale = scale(forQuartzRect: scWindow.frame, displays: shareable.displays)
+                    config.width = max(16, Int(wPt * winScale))
+                    config.height = max(16, Int(hPt * winScale))
                     config.showsCursor = false
                     config.capturesAudio = false
                     config.ignoreShadowsSingleWindow = true
@@ -2666,6 +2727,16 @@ final class MenuBarCatalogService {
         return false
     }
 
+    private static func backingScale(for scDisplay: SCDisplay, screens: [NSScreen], fallback: CGFloat) -> CGFloat {
+        for screen in screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               num.uint32Value == scDisplay.displayID {
+                return screen.backingScaleFactor
+            }
+        }
+        return ScreenMenuBarBounds.quartzScreen(for: scDisplay.frame, in: screens)?.backingScaleFactor ?? fallback
+    }
+
     private static func hasAnyLayer25MenuBarWindow(forPIDs pids: Set<Int32>) -> Bool {
         guard !pids.isEmpty,
               let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
@@ -3327,12 +3398,14 @@ final class MenuBarCatalogService {
               ScreenMenuBarBounds.isOnscreen(frame) else {
             return nil
         }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let currentScreens = NSScreen.screens
+        let fallbackScale = NSScreen.main?.backingScaleFactor ?? 2.0
         do {
             let shareable = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             guard let display = shareable.displays.first(where: { $0.frame.intersects(frame) }) else {
                 return nil
             }
+            let displayScale = Self.backingScale(for: display, screens: currentScreens, fallback: fallbackScale)
             let ownPID = ProcessInfo.processInfo.processIdentifier
             let excludedOwnWindows = shareable.windows.filter { $0.owningApplication?.processID == ownPID }
             let stripHeightPt = max(32.0, min(64.0, ceil((frame.minY - display.frame.minY) + frame.height) + 2.0))
@@ -3341,8 +3414,8 @@ final class MenuBarCatalogService {
             let filter = SCContentFilter(display: display, excludingWindows: excludedOwnWindows)
             let config = SCStreamConfiguration()
             config.sourceRect = CGRect(x: 0, y: 0, width: stripWidthPt, height: stripHeightPt)
-            config.width = max(64, Int(stripWidthPt * scale))
-            config.height = max(32, Int(stripHeightPt * scale))
+            config.width = max(64, Int(stripWidthPt * displayScale))
+            config.height = max(32, Int(stripHeightPt * displayScale))
             config.showsCursor = false
             config.capturesAudio = false
 

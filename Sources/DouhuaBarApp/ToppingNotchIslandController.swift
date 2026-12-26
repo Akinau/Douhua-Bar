@@ -23,9 +23,26 @@ final class ToppingNotchIslandController {
     private var outsideLocalMonitor: Any?
     private var bannerDismissTask: Task<Void, Never>?
     private var delayedRefreshTask: Task<Void, Never>?
+    nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
 
     init(appState: AppState) {
         self.appState = appState
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel != nil else { return }
+                self.layoutPanel(animated: false)
+            }
+        }
+    }
+
+    deinit {
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
     }
 
     func sync() {
@@ -255,9 +272,10 @@ final class ToppingNotchIslandController {
             }
             return screen.frame.midX
         }()
-        let topOffset: CGFloat = (screen.auxiliaryTopRightArea != nil) ? 4 : 6
+        // Sit cleanly below the physical MacBook camera notch and top menu bar on all displays.
+        let topAnchorY = min(screen.visibleFrame.maxY, screen.frame.maxY - max(24.0, screen.safeAreaInsets.top)) - 4.0
         let originX = notchCenterX - targetSize.width * 0.5
-        let originY = screen.frame.maxY - targetSize.height - topOffset
+        let originY = topAnchorY - targetSize.height
         let targetRect = NSRect(origin: NSPoint(x: originX, y: originY), size: targetSize)
 
         if animated {
@@ -401,7 +419,7 @@ private struct ToppingIslandView: View {
                         if agents.isEmpty && ports.isEmpty && files.isEmpty {
                             Text(appState.settings.enabledToppings.contains(.aiAgentHub)
                                  ? l10n.noActiveAIAgentsHint
-                                 : "暂无内容 · 拖入文件或启用 AI Live Hub 后会显示在这里")
+                                 : l10n.toppingsIslandEmptyHint)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 6)
@@ -466,23 +484,26 @@ private struct ToppingIslandView: View {
                                         .foregroundStyle(.primary.opacity(0.86))
                                         .lineLimit(1)
                                     Spacer(minLength: 4)
-                                    Button(l10n.openInBrowserBtn) {
-                                        appState.toppingsService.openPortInBrowser(port.port)
+                                    if ToppingsService.isSafeHTTPBrowserPort(port: port.port, processName: port.processName) {
+                                        Button(l10n.openInBrowserBtn) {
+                                            appState.toppingsService.openPortInBrowser(port.port, processName: port.processName)
+                                        }
+                                        .font(.system(size: 10, weight: .medium))
+                                        .douhuaGlassButton()
+                                        .controlSize(.mini)
                                     }
-                                    .font(.system(size: 10, weight: .medium))
-                                    .douhuaGlassButton()
-                                    .controlSize(.mini)
 
                                     Button {
                                         appState.toppingsService.confirmAndReleasePort(port, l10n: l10n)
                                     } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 19, height: 19)
+                                        Label(l10n.killPortBtn, systemImage: "stop.circle.fill")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.red)
                                     }
                                     .buttonStyle(.plain)
-                                    .douhuaGlassCircle(clear: true, interactive: true)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .douhuaGlassCapsule(clear: true, interactive: true)
                                     .help(l10n.killPortBtn)
                                 }
                                 .padding(.horizontal, 8)

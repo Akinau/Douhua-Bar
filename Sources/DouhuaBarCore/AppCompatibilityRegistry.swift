@@ -27,55 +27,68 @@ public enum AppCompatibilityRegistry {
         "pid.focus"
     ]
 
+    private static let additionalProtectedSystemBundleIDsLower: Set<String> = Set(
+        additionalProtectedSystemBundleIDs.map { $0.lowercased() }
+    )
+
+    public static func isProtectedSystemBundle(_ bundleID: String) -> Bool {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return additionalProtectedSystemBundleIDsLower.contains(lower)
+    }
+
     /// Apps that fail to materialize reliably under `MBAssessmentModeConfiguration` allowlist swaps
     /// (for example Qt/custom status apps with null bundle paths like `Macs Fan Control` or `Setapp`)
     /// and therefore require briefly suspending the assessment assertion to reveal cleanly.
-    private static let assertionSuspensionRevealBundleIDs: Set<String> = [
+    private static let assertionSuspensionRevealBundleIDsLower: Set<String> = [
         "com.crystalidea.macsfancontrol",
-        "com.setapp.DesktopClient"
+        "com.setapp.desktopclient"
     ]
 
     /// Known multi-slot iStat Menus bundle identifiers and Setapp/MAS variants from Bartender 7.
-    private static let multiSlotBundleIDs: Set<String> = [
+    private static let multiSlotBundleIDsLower: Set<String> = [
         "com.bjango.istatmenus",
         "com.bjango.istatmenus.status",
         "com.bjango.istatmenusstatus",
         "com.bjango.istatmenus-setapp.status",
-        "Y93TK974AT.com.bjango.istatmenus.status.mas"
+        "y93tk974at.com.bjango.istatmenus.status.mas"
     ]
 
     /// Apps whose synthetic PID-targeted events are rejected or ignored (`1Password`, `Bitwarden`,
     /// `Figma`, `Witch`, `Macs Fan Control`) and must be activated with a real cursor/HID click.
-    private static let physicalHIDPreferredBundleIDs: Set<String> = [
+    private static let physicalHIDPreferredBundleIDsLower: Set<String> = [
         "com.bitwarden.desktop",
-        "com.figma.Desktop",
+        "com.figma.desktop",
         "com.manytricks.witchdaemon",
         "com.crystalidea.macsfancontrol"
     ]
 
     /// Special-identity apps (dynamic multi-icon / daemon-owned / protected agents) whose saved keys
     /// must not be collapsed aggressively by single-icon deduplication.
-    private static let specialIdentityBundleIDs: Set<String> = [
-        "com.google.GoogleDrive",
-        "com.privateinternetaccess.osx.PIA-VPN",
+    private static let specialIdentityBundleIDsLower: Set<String> = [
+        "com.google.googledrive",
+        "com.privateinternetaccess.osx.pia-vpn",
         "com.backblaze.bzbmenu",
         "at.obdev.littlesnitch.agent"
     ]
 
     public static func requiresAssertionSuspensionToReveal(bundleID: String) -> Bool {
-        assertionSuspensionRevealBundleIDs.contains(bundleID)
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return assertionSuspensionRevealBundleIDsLower.contains(lower)
     }
 
     public static func isMultiSlotStatusApp(bundleID: String) -> Bool {
-        multiSlotBundleIDs.contains(bundleID) || bundleID.hasPrefix("com.bjango.istatmenus.")
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return multiSlotBundleIDsLower.contains(lower) || lower.hasPrefix("com.bjango.istatmenus.")
     }
 
     public static func shouldAvoidAutoYieldInOverflow(bundleID: String) -> Bool {
-        isMultiSlotStatusApp(bundleID: bundleID) || bundleID == "at.obdev.littlesnitch.agent"
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return isMultiSlotStatusApp(bundleID: lower) || lower == "at.obdev.littlesnitch.agent"
     }
 
     public static func prefersPhysicalHIDClick(bundleID: String) -> Bool {
-        bundleID.hasPrefix("com.1password.1password") || physicalHIDPreferredBundleIDs.contains(bundleID)
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("com.1password.1password") || physicalHIDPreferredBundleIDsLower.contains(lower)
     }
 
     public static func skipPIDClickFallback(bundleID: String) -> Bool {
@@ -83,17 +96,20 @@ public enum AppCompatibilityRegistry {
     }
 
     public static func cursorHoldAfterClickUpMs(bundleID: String) -> UInt64 {
-        if prefersPhysicalHIDClick(bundleID: bundleID) || bundleID.lowercased().hasSuffix(".helper") {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if prefersPhysicalHIDClick(bundleID: lower) || lower.hasSuffix(".helper") {
             return 90
         }
         return 55
     }
 
     public static func isSpecialIdentityApp(bundleID: String) -> Bool {
-        specialIdentityBundleIDs.contains(bundleID) || isMultiSlotStatusApp(bundleID: bundleID)
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return specialIdentityBundleIDsLower.contains(lower) || isMultiSlotStatusApp(bundleID: lower)
     }
 
     public static func usesShortAppMenuBarWidthHint(bundleID: String) -> Bool {
-        bundleID == "io.alacritty" || bundleID.hasPrefix("com.busymac.")
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "io.alacritty" || lower.hasPrefix("com.busymac.")
     }
 }

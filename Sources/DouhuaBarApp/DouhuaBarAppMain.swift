@@ -75,8 +75,9 @@ final class DouhuaBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Allow genuine termination only when invoked from Douhua Bar's status bar menu, signal, or macOS logout/shutdown.
-        if appState.isExplicitQuitRequested || Self.isSystemLogoutOrShutdownEvent() {
+        // Allow genuine termination when invoked from Douhua Bar's menu, signals, logout/restart/shutdown,
+        // or external quit requests (Activity Monitor, AppleScript quit, installers).
+        if appState.isExplicitQuitRequested || Self.isExternalOrSystemQuitAppleEvent(hasManagementWindow: appState.isSettingsWindowOpen || appState.isOnboardingWindowOpen) {
             return .terminateNow
         }
 
@@ -91,15 +92,31 @@ final class DouhuaBarAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateCancel
     }
 
-    private static func isSystemLogoutOrShutdownEvent() -> Bool {
-        guard let event = NSAppleEventManager.shared().currentAppleEvent,
-              let reasonDesc = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+    private static func isExternalOrSystemQuitAppleEvent(hasManagementWindow: Bool) -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else {
             return false
         }
-        let reason = reasonDesc.typeCodeValue
-        return reason == OSType(kAEShutDown)
-            || reason == OSType(kAERestart)
-            || reason == OSType(kAEReallyLogOut)
+        // Any macOS logout/restart/shutdown AppleEvent carries kAEQuitReason (kAEShutDown, kAERestart,
+        // kAEReallyLogOut, kAELogOut, kAEShowRestartDialog, kAEShowShutdownDialog, etc.).
+        if event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil {
+            return true
+        }
+        if event.eventClass == AEEventClass(kCoreEventClass)
+            && event.eventID == AEEventID(kAEQuitApplication) {
+            guard hasManagementWindow else {
+                return true
+            }
+            if let senderPIDDesc = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr)) {
+                let senderPID = senderPIDDesc.int32Value
+                if senderPID != ProcessInfo.processInfo.processIdentifier {
+                    let senderBundle = NSRunningApplication(processIdentifier: senderPID)?.bundleIdentifier?.lowercased()
+                    if senderBundle != "com.apple.dock" {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

@@ -177,8 +177,32 @@ public enum DiagnosticPrivacyRedactor {
             userName: userName
         )
         if !includeRawMenuTitles {
+            copy.customMainIconText = redactMenuText(
+                copy.customMainIconText,
+                includeRaw: false,
+                homePath: homePath,
+                userName: userName
+            )
+            copy.spacers = copy.spacers.map { spacer in
+                var s = spacer
+                s.customText = redactMenuText(s.customText, includeRaw: false, homePath: homePath, userName: userName)
+                return s
+            }
+            copy.triggers = copy.triggers.map { trigger in
+                var t = trigger
+                t.name = redactMenuText(t.name, includeRaw: false, homePath: homePath, userName: userName)
+                if case .frontmostApp(let bid, let appName) = t.condition {
+                    let redactedBid = bid.lowercased().hasPrefix("com.apple.")
+                        ? bid
+                        : "bundle:hash:\(fnv1a32Hex(bid))"
+                    let redactedAppName = redactMenuText(appName, includeRaw: false, homePath: homePath, userName: userName)
+                    t.condition = .frontmostApp(bundleIdentifier: redactedBid, appName: redactedAppName)
+                }
+                return t
+            }
             copy.profiles = copy.profiles.map { profile in
                 var p = profile
+                p.name = redactMenuText(p.name, includeRaw: false, homePath: homePath, userName: userName)
                 var redactedSections: [String: MenuBarSection] = [:]
                 for key in p.itemSections.keys.sorted() {
                     let rKey = redactCanonicalID(key, includeRaw: false, homePath: homePath, userName: userName)

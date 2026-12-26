@@ -1,4 +1,5 @@
 import Foundation
+import os
 import CoreGraphics
 
 public struct DividerBoundaries: Equatable, Sendable {
@@ -161,6 +162,13 @@ public enum LayoutClassifier {
         return baseScore
     }
 
+    private static let pinyinCache = OSAllocatedUnfairLock<[String: (full: String, initials: String)]>(initialState: [:])
+    private static let pinyinCacheLimit = 4096
+
+    private static func isPureASCII(_ text: String) -> Bool {
+        text.utf8.allSatisfy { $0 < 0x80 }
+    }
+
     /// Dual-engine matching supporting exact/prefix/substring, subsequence, and native Chinese Pinyin + initials.
     public static func fuzzyTextScore(query: String, primary: String, corpus: String) -> Int {
         let pLower = primary.lowercased()
@@ -171,29 +179,41 @@ public enum LayoutClassifier {
         if pLower.contains(query) { return 620 }
         if cLower.contains(query) { return 480 }
 
-        // Native CFStringTransform Pinyin & initials match (zero external dictionary).
-        let primaryPinyin = pinyinForms(for: primary)
-        if primaryPinyin.initials.hasPrefix(query) { return 560 }
-        if primaryPinyin.initials.contains(query) { return 460 }
-        if primaryPinyin.full.contains(query) { return 420 }
+        // Native CFStringTransform Pinyin & initials match (zero external dictionary),
+        // skipping ICU conversion when query is non-ASCII or target text is already pure ASCII.
+        let canMatchPinyin = !query.isEmpty && isPureASCII(query)
+        var computedPrimaryPinyin: (full: String, initials: String)?
+        if canMatchPinyin && !isPureASCII(primary) {
+            let primaryPinyin = pinyinForms(for: primary)
+            computedPrimaryPinyin = primaryPinyin
+            if primaryPinyin.initials.hasPrefix(query) { return 560 }
+            if primaryPinyin.initials.contains(query) { return 460 }
+            if primaryPinyin.full.contains(query) { return 420 }
+        }
 
-        let corpusPinyin = pinyinForms(for: corpus)
-        if corpusPinyin.initials.contains(query) { return 380 }
-        if corpusPinyin.full.contains(query) { return 340 }
+        if canMatchPinyin && !isPureASCII(corpus) {
+            let corpusPinyin = pinyinForms(for: corpus)
+            if corpusPinyin.initials.contains(query) { return 380 }
+            if corpusPinyin.full.contains(query) { return 340 }
+        }
 
         // Subsequence match on primary display name and primary Pinyin only (avoids false hits across metadata tokens).
         if let subseqScore = subsequenceMatchScore(query: query, target: pLower) {
             return subseqScore
         }
-        if primaryPinyin.full != pLower,
+        if let primaryPinyin = computedPrimaryPinyin,
+           primaryPinyin.full != pLower,
            let pinyinSubseq = subsequenceMatchScore(query: query, target: primaryPinyin.full) {
             return max(110, pinyinSubseq - 10)
         }
         return 0
     }
 
-    /// Converts Chinese text into compact Pinyin full string and initials using CoreFoundation.
+    /// Converts Chinese text into compact Pinyin full string and initials using CoreFoundation with bounded caching.
     public static func pinyinForms(for text: String) -> (full: String, initials: String) {
+        if let cached = pinyinCache.withLock({ $0[text] }) {
+            return cached
+        }
         let mutable = NSMutableString(string: text) as CFMutableString
         CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
         CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
@@ -204,7 +224,14 @@ public enum LayoutClassifier {
             .filter { !$0.isEmpty }
         let full = tokens.joined()
         let initials = String(tokens.compactMap(\.first))
-        return (full, initials)
+        let result = (full, initials)
+        pinyinCache.withLock { cache in
+            if cache.count >= pinyinCacheLimit {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[text] = result
+        }
+        return result
     }
 
     private static func subsequenceMatchScore(query: String, target: String) -> Int? {

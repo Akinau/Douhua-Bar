@@ -13,7 +13,8 @@ fi
 CERT_NAME="Douhua Bar Local Dev"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$CERT_NAME\""; then
+IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if grep -q "\"$CERT_NAME\"" <<< "$IDENTITIES"; then
     echo "✔ Stable code signing certificate '$CERT_NAME' is already installed and valid."
     exit 0
 fi
@@ -54,7 +55,7 @@ openssl pkcs12 -export \
     -in "$TMP_DIR/cert.pem" \
     -out "$TMP_DIR/cert.p12" \
     -passout pass:douhuabar \
-    "${PKCS12_EXTRA_FLAGS[@]}" >/dev/null 2>&1
+    ${PKCS12_EXTRA_FLAGS[@]+"${PKCS12_EXTRA_FLAGS[@]}"} >/dev/null 2>&1
 
 echo "▶ Importing certificate into login Keychain (may prompt for macOS login password to trust for Code Signing)..."
 security import "$TMP_DIR/cert.p12" -k "$KEYCHAIN" -P douhuabar -T /usr/bin/codesign >/dev/null

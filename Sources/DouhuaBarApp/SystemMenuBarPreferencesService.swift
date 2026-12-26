@@ -262,19 +262,23 @@ final class SystemMenuBarPreferencesService {
         }
 
         var result: [DisabledSystemItemInfo] = []
-        var seenKeys = Set<String>()
+        var seenCanonicalKeys = Set<String>()
+        let aliasMap: [String: String] = [
+            "AirPort": "WiFi",
+            "DoNotDisturb": "FocusModes"
+        ]
 
         for module in knownSystemModules {
             let visibleKey = "NSStatusItem Visible \(module.key)"
             let isVisible = (prefsDict[visibleKey] as? Bool)
                 ?? (CFPreferencesCopyAppValue(visibleKey as CFString, "com.apple.controlcenter" as CFString) as? Bool)
-            if let isVisible, !isVisible, !seenKeys.contains(module.key) {
-                seenKeys.insert(module.key)
+            let canonicalKey = aliasMap[module.key] ?? module.key
+            if let isVisible, !isVisible, seenCanonicalKeys.insert(canonicalKey).inserted {
                 result.append(
                     DisabledSystemItemInfo(
-                        moduleKey: module.key,
+                        moduleKey: canonicalKey,
                         sfSymbolName: module.symbol,
-                        localizedKey: module.key
+                        localizedKey: canonicalKey
                     )
                 )
             }
@@ -341,29 +345,6 @@ final class SystemMenuBarPreferencesService {
         return (plist, format)
     }
 
-    private func writeFullMenuBarPlist(
-        _ plist: [String: Any],
-        format: PropertyListSerialization.PropertyListFormat = .binary,
-        to url: URL
-    ) -> Bool {
-        guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: format, options: 0) else {
-            return false
-        }
-        do {
-            try data.write(to: url, options: .atomic)
-            return true
-        } catch {
-            // Single-file security-scoped bookmarks grant write access to the target file inode,
-            // not necessarily temp-file creation in the parent directory.
-            do {
-                try data.write(to: url, options: [])
-                return true
-            } catch {
-                return false
-            }
-        }
-    }
-
     /// Updates TrailingItemPreferredPositions via CFPreferencesSetValue + CFPreferencesSynchronize so MenuBarAgent picks up changes live.
     @discardableResult
     func syncDividerPreferredPositionsToPlist(
@@ -420,6 +401,8 @@ final class SystemMenuBarPreferencesService {
     @discardableResult
     func moveStatusItemInMenuBarPlist(
         bundleID: String,
+        itemTitle: String = "",
+        axIdentifier: String = "",
         targetSection: MenuBarSection
     ) -> Bool {
         let targetBundleLower = bundleID.lowercased()
@@ -449,10 +432,32 @@ final class SystemMenuBarPreferencesService {
                 (positions[key] as? NSNumber)?.doubleValue
             }
 
-            guard let targetKey = positions.keys.first(where: {
+            let matchingKeys = positions.keys.sorted().filter {
                 guard let parsed = MenuBarAgentPlistKeyParser.parse($0) else { return false }
                 return !parsed.isSystemModule && parsed.bundleIdentifier.lowercased() == targetBundleLower
-            }) else {
+            }
+            let targetKey: String
+            if matchingKeys.count == 1 {
+                targetKey = matchingKeys[0]
+            } else if matchingKeys.count > 1 {
+                let rawHintTokens = [axIdentifier, itemTitle]
+                    .map { raw -> String in
+                        raw.replacingOccurrences(of: #"#(?:slot|win|inst)\d+$"#, with: "", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased()
+                    }
+                    .filter { !$0.isEmpty }
+                let exactMatches = matchingKeys.filter { key in
+                    guard let parsed = MenuBarAgentPlistKeyParser.parse(key) else { return false }
+                    let tokenLower = parsed.itemToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return !tokenLower.isEmpty && rawHintTokens.contains(tokenLower)
+                }
+                guard exactMatches.count == 1 else {
+                    // Ambiguous multi-icon bundle: let physical Cmd+Drag move the exact target item instead of guessing.
+                    return false
+                }
+                targetKey = exactMatches[0]
+            } else {
                 return false
             }
 
@@ -523,7 +528,8 @@ final class SystemMenuBarPreferencesService {
     }
 
     /// Writes macOS global NSStatusItemSpacing & NSStatusItemSelectionPadding cleanly via CFPreferences.
-    func applySpacingPreset(_ preset: MenuBarSpacingPreset) {
+    @discardableResult
+    func applySpacingPreset(_ preset: MenuBarSpacingPreset) -> Bool {
         let spacingVal = preset.spacingPixels.map { NSNumber(value: $0) }
         let paddingVal = preset.selectionPaddingPixels.map { NSNumber(value: $0) }
 
@@ -541,7 +547,7 @@ final class SystemMenuBarPreferencesService {
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost
         )
-        CFPreferencesSynchronize(
+        return CFPreferencesSynchronize(
             kCFPreferencesAnyApplication,
             kCFPreferencesCurrentUser,
             kCFPreferencesCurrentHost

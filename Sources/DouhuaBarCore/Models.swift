@@ -33,6 +33,71 @@ public struct AgentStatusEntry: Identifiable, Codable, Equatable, Hashable, Send
         self.focusBundle = focusBundle
         self.updatedAt = updatedAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        source = try c.decode(String.self, forKey: .source)
+        title = try c.decode(String.self, forKey: .title)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "info"
+        focusBundle = try c.decodeIfPresent(String.self, forKey: .focusBundle) ?? ""
+        if let decodedDate = try? c.decodeIfPresent(Date.self, forKey: .updatedAt) {
+            updatedAt = decodedDate
+        } else if let isoString = try? c.decodeIfPresent(String.self, forKey: .updatedAt) {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let isoBasic = ISO8601DateFormatter()
+            updatedAt = iso.date(from: isoString) ?? isoBasic.date(from: isoString) ?? Date()
+        } else {
+            updatedAt = Date()
+        }
+    }
+}
+
+/// OS-version-adaptive runtime strategy for menu bar discovery and idle scanning cadence.
+public struct MenuBarPlatformStrategy: Equatable, Sendable {
+    public let usesModernSceneHostedMenuBar: Bool
+    public let shouldMonitorLayer25WindowList: Bool
+    public let emptyAXCacheTTL: TimeInterval
+    public let idleFullScanIntervalMs: Int
+    public let fallbackIdleScanSkipWindow: TimeInterval
+
+    public init(
+        usesModernSceneHostedMenuBar: Bool,
+        shouldMonitorLayer25WindowList: Bool,
+        emptyAXCacheTTL: TimeInterval,
+        idleFullScanIntervalMs: Int,
+        fallbackIdleScanSkipWindow: TimeInterval
+    ) {
+        self.usesModernSceneHostedMenuBar = usesModernSceneHostedMenuBar
+        self.shouldMonitorLayer25WindowList = shouldMonitorLayer25WindowList
+        self.emptyAXCacheTTL = emptyAXCacheTTL
+        self.idleFullScanIntervalMs = idleFullScanIntervalMs
+        self.fallbackIdleScanSkipWindow = fallbackIdleScanSkipWindow
+    }
+
+    public static func resolve(
+        osMajorVersion: Int,
+        isMenuBarClientCoreAvailable: Bool
+    ) -> MenuBarPlatformStrategy {
+        let modern = (osMajorVersion >= 26) || isMenuBarClientCoreAvailable
+        if modern {
+            return MenuBarPlatformStrategy(
+                usesModernSceneHostedMenuBar: true,
+                shouldMonitorLayer25WindowList: false,
+                emptyAXCacheTTL: 28.0,
+                idleFullScanIntervalMs: 30_000,
+                fallbackIdleScanSkipWindow: 28.0
+            )
+        }
+        return MenuBarPlatformStrategy(
+            usesModernSceneHostedMenuBar: false,
+            shouldMonitorLayer25WindowList: true,
+            emptyAXCacheTTL: 65.0,
+            idleFullScanIntervalMs: 60_000,
+            fallbackIdleScanSkipWindow: 58.0
+        )
+    }
 }
 
 /// Active localhost development TCP listener discovered on demand when `aiAgentHub` is enabled.
@@ -333,12 +398,12 @@ public struct ShowForUpdatesConfig: Codable, Equatable, Hashable, Sendable {
         self.watchedCanonicalIDs = watchedCanonicalIDs
     }
 
-    private static let highFrequencyTelemetryBundles: Set<String> = [
+    private static let highFrequencyTelemetryBundlesLower: Set<String> = [
         "com.bjango.istatmenus.status",
-        "com.metacubex.ClashX.meta",
+        "com.metacubex.clashx.meta",
         "com.crystalidea.macsfancontrol",
-        "com.tencent.LemonMonitor",
-        "eu.exelban.Stats",
+        "com.tencent.lemonmonitor",
+        "eu.exelban.stats",
         "com.apple.controlcenter"
     ]
 
@@ -349,7 +414,7 @@ public struct ShowForUpdatesConfig: Codable, Equatable, Hashable, Sendable {
         }
         // When watching all by default, skip continuous live-speed/sensor gauges so they never cause show/hide loops.
         let bundle = canonicalID.components(separatedBy: "::").first ?? canonicalID
-        if Self.highFrequencyTelemetryBundles.contains(bundle) {
+        if Self.highFrequencyTelemetryBundlesLower.contains(bundle.lowercased()) {
             return false
         }
         return true
@@ -1184,7 +1249,7 @@ public enum MenuBarTitleSanitizer {
         if trimmed.range(of: #"(?i)\d+(?:[.,]\d+)?\s*(?:b|kb|mb|gb|tb|kib|mib|gib|kbps|mbps|gbps)/s|\d+\s*(?:bps|kbps|mbps|gbps)\b"#, options: .regularExpression) != nil {
             return true
         }
-        if trimmed.range(of: #"(?i)(?:下载|上传|下行|上行|download|upload|down|up)\s*[:：]?\s*\d+"#, options: .regularExpression) != nil {
+        if trimmed.range(of: #"(?i)(?:下载|上传|下行|上行|\b(?:download|upload|down|up)\b)\s*[:：]?\s*\d+"#, options: .regularExpression) != nil {
             return true
         }
 
@@ -1225,10 +1290,11 @@ public enum MenuBarTitleSanitizer {
     /// Migrates legacy unstable `canonicalID` keys persisted in older config files to stable keys.
     /// Returns `""` when the key represents a ghost internal object that should be removed.
     public static func canonicalMigrationTarget(forLegacyKey key: String) -> String? {
-        if key == "com.apple.MenuBarAgent::MenuBarAgent" || key.hasPrefix("com.apple.MenuBarAgent::") {
+        let lowerKey = key.lowercased()
+        if lowerKey == "com.apple.menubaragent::menubaragent" || lowerKey.hasPrefix("com.apple.menubaragent::") {
             return ""
         }
-        if key.hasPrefix("com.apple.TextInputMenuAgent::") {
+        if lowerKey.hasPrefix("com.apple.textinputmenuagent::") {
             let canonical = "com.apple.TextInputMenuAgent::TextInputMenuAgent.InputSource"
             return key == canonical ? nil : canonical
         }
@@ -1239,12 +1305,12 @@ public enum MenuBarTitleSanitizer {
             return nil
         }
         let fallbackName: String
-        switch bundleID {
+        switch bundleID.lowercased() {
         case "com.bjango.istatmenus.status":
             fallbackName = "iStat Menus Status"
         case "com.tencent.qq":
             fallbackName = "QQ"
-        case "com.metacubex.ClashX.meta":
+        case "com.metacubex.clashx.meta":
             fallbackName = "ClashX Meta"
         default:
             let lastSeg = bundleID.split(separator: ".").last.map(String.init) ?? bundleID
@@ -1425,9 +1491,10 @@ public enum MenuBarIdentityReconciler {
         var updatedSaved = savedSections
         var migratedLive: [String: MenuBarSection] = [:]
 
+        let excludedLower = Set(excludedSystemBundles.map { $0.lowercased() })
         for (bundleID, liveKeys) in liveKeysByBundle {
             guard !bundleID.isEmpty,
-                  !excludedSystemBundles.contains(bundleID),
+                  !excludedLower.contains(bundleID.lowercased()),
                   !AppCompatibilityRegistry.isSpecialIdentityApp(bundleID: bundleID),
                   liveKeys.count == 1,
                   let liveKey = liveKeys.first,
@@ -1645,10 +1712,15 @@ public enum NativeHidingPlanner {
             }
         }
 
+        let systemAndProtectedLower = Set(systemAndProtectedBundles.map { $0.lowercased() })
         let overflowConcealed = extraConcealedBundleIDs
-            .subtracting(systemAndProtectedBundles)
-            .subtracting(extraAllowedBundleIDs)
-            .filter { !$0.isEmpty && !isExtraAllowed($0.lowercased()) && !isTempRevealed($0) }
+            .filter {
+                let lower = $0.lowercased()
+                return !$0.isEmpty
+                    && !systemAndProtectedLower.contains(lower)
+                    && !isExtraAllowed(lower)
+                    && !isTempRevealed($0)
+            }
 
         let effectiveConcealed = candidateConcealed
             .union(overflowConcealed)
@@ -1671,7 +1743,8 @@ public enum NativeHidingPlanner {
         if let ownBundleID, !ownBundleID.isEmpty {
             allowed.insert(ownBundleID)
         }
-        allowed.subtract(effectiveConcealed)
+        let concealedLower = Set(effectiveConcealed.map { $0.lowercased() })
+        allowed = allowed.filter { !concealedLower.contains($0.lowercased()) }
 
         return NativeHidingPlan(
             shouldRestrict: true,
@@ -2041,10 +2114,11 @@ public enum NativeOverflowPlanner {
         preferConcealingShownBeforeHidden: Bool = false
     ) -> Set<String> {
         let allItemsByBundle = Dictionary(grouping: allItems, by: \.bundleIdentifier)
+        let protectedLower = Set(protectedBundleIDs.map { $0.lowercased() })
 
         var result = Set(existingOverflowBundles.filter { bid in
             guard !bid.isEmpty,
-                  !protectedBundleIDs.contains(bid),
+                  !protectedLower.contains(bid.lowercased()),
                   let matches = allItemsByBundle[bid],
                   !matches.isEmpty,
                   !matches.contains(where: \.isSystemItem) else {
@@ -2057,12 +2131,12 @@ public enum NativeOverflowPlanner {
         var widthByBundle: [String: Double] = [:]
         var minXByBundle: [String: Double] = [:]
         var rankByBundle: [String: Int] = [:]
-        var systemBundles = Set<String>()
+        var systemBundlesLower = Set<String>()
 
         for item in liveVisible {
             let bid = item.bundleIdentifier
             if item.isSystemItem {
-                systemBundles.insert(bid)
+                systemBundlesLower.insert(bid.lowercased())
             }
             let itemSpan = max(22.0, item.bounds.width) + perItemSpacingEstimate
             widthByBundle[bid, default: 0.0] += itemSpan
@@ -2072,9 +2146,10 @@ public enum NativeOverflowPlanner {
         }
 
         let eligibleVictims = widthByBundle.keys.filter { bid in
-            !bid.isEmpty
-                && !systemBundles.contains(bid)
-                && !protectedBundleIDs.contains(bid)
+            let lower = bid.lowercased()
+            return !bid.isEmpty
+                && !systemBundlesLower.contains(lower)
+                && !protectedLower.contains(lower)
                 && !result.contains(bid)
         }.sorted { lhs, rhs in
             let lAvoid = AppCompatibilityRegistry.shouldAvoidAutoYieldInOverflow(bundleID: lhs) ? 1 : 0
@@ -2174,15 +2249,19 @@ public enum NativeOverflowPlanner {
             }
         }
 
+        let protectedLower = Set(protectedBundleIDs.map { $0.lowercased() })
+        let ownLower = ownBundleID?.lowercased()
+        let targetLower = targetItem.bundleIdentifier.lowercased()
         var spanByBundle: [String: Double] = [:]
         var minXByBundle: [String: Double] = [:]
         for item in liveVisible {
             let bid = item.bundleIdentifier
+            let bidLower = bid.lowercased()
             guard !bid.isEmpty,
                   !item.isSystemItem,
-                  bid != targetItem.bundleIdentifier,
-                  bid != ownBundleID,
-                  !protectedBundleIDs.contains(bid) else {
+                  bidLower != targetLower,
+                  bidLower != ownLower,
+                  !protectedLower.contains(bidLower) else {
                 continue
             }
             let itemSpan = max(22.0, item.bounds.width) + perItemSpacingEstimate
@@ -2228,26 +2307,25 @@ public enum MenuBarClickKind: Sendable, Equatable {
 }
 
 public enum BundleIdentityMatcher {
-    private static let companionSuffixes = [
-        ".helper",
-        ".launcher",
-        ".agent",
-        ".tray",
-        ".status",
-        ".menubar",
-        ".menu",
-        ".menubarapp",
-        ".statusitem",
-        ".daemon",
-        ".widget"
-    ]
-
     private static let genericVendorRoots: Set<String> = [
+        "com.apple",
         "com.electron",
         "com.tencent",
         "com.google",
         "com.microsoft",
-        "com.adobe"
+        "com.adobe",
+        "com.jetbrains",
+        "io.github",
+        "com.github",
+        "org.bitbucket",
+        "gitlab.com"
+    ]
+
+    private static let hostingNamespaces: Set<String> = [
+        "io.github",
+        "com.github",
+        "org.bitbucket",
+        "gitlab.com"
     ]
 
     private static let companionSegmentTokens: Set<String> = [
@@ -2261,25 +2339,52 @@ public enum BundleIdentityMatcher {
         "menubarapp",
         "statusitem",
         "daemon",
-        "widget"
+        "widget",
+        "loginhelper",
+        "xpc",
+        "renderer",
+        "gpu",
+        "plugin"
     ]
 
-    public static func parentBundleIdentifier(for bundleID: String) -> String? {
-        guard !bundleID.isEmpty else { return nil }
-        let lowered = bundleID.lowercased()
-        for suffix in companionSuffixes {
-            if lowered.hasSuffix(suffix) {
-                let prefix = String(bundleID.dropLast(suffix.count))
-                if prefix.contains(".") && !genericVendorRoots.contains(prefix.lowercased()) {
-                    return prefix
-                }
+    private static func isGenericRoot(_ lowerPrefix: String) -> Bool {
+        if lowerPrefix == "com.apple" || lowerPrefix.hasPrefix("com.apple.") || genericVendorRoots.contains(lowerPrefix) {
+            return true
+        }
+        let segments = lowerPrefix.split(separator: ".")
+        if segments.count == 3 {
+            let firstTwo = "\(segments[0]).\(segments[1])"
+            if hostingNamespaces.contains(firstTwo) {
+                return true
             }
         }
-        let components = bundleID.split(separator: ".")
-        if components.count >= 4 {
-            return components.dropLast().joined(separator: ".")
+        return false
+    }
+
+    private static func isCompanionSegment(_ segmentLower: String) -> Bool {
+        companionSegmentTokens.contains(segmentLower) || segmentLower.hasPrefix("helper")
+    }
+
+    public static func parentBundleIdentifier(for bundleID: String) -> String? {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.lowercased().hasPrefix("com.apple.") else {
+            return nil
         }
-        return nil
+        var components = trimmed.split(separator: ".")
+        var strippedAny = false
+        while components.count >= 3,
+              let last = components.last,
+              isCompanionSegment(String(last).lowercased()) {
+            components.removeLast()
+            strippedAny = true
+        }
+        guard strippedAny else { return nil }
+        let candidate = components.joined(separator: ".")
+        guard candidate.contains("."), !isGenericRoot(candidate.lowercased()) else {
+            return nil
+        }
+        return candidate
     }
 
     /// Strict direct parent <-> companion-helper match (e.g. `com.electron.lark` <-> `com.electron.lark.helper`)
@@ -2297,38 +2402,31 @@ public enum BundleIdentityMatcher {
         func isChild(_ child: String, of parent: String) -> Bool {
             let parentSegments = parent.split(separator: ".")
             guard parentSegments.count >= 2,
-                  !genericVendorRoots.contains(parent),
+                  !isGenericRoot(parent),
                   child.hasPrefix(parent + ".") else {
                 return false
             }
             let suffix = child.dropFirst(parent.count + 1)
-            guard let firstSegment = suffix.split(separator: ".").first else {
+            let suffixSegments = suffix.split(separator: ".")
+            guard !suffixSegments.isEmpty else {
                 return false
             }
-            return companionSegmentTokens.contains(String(firstSegment))
+            return suffixSegments.allSatisfy { isCompanionSegment(String($0)) }
         }
         return isChild(l, of: r) || isChild(r, of: l)
     }
 
     public static func areRelated(_ lhs: String, _ rhs: String) -> Bool {
-        let l = lhs.lowercased()
-        let r = rhs.lowercased()
+        let l = lhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let r = rhs.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !l.isEmpty, !r.isEmpty else { return false }
-        if l == r || l.hasPrefix(r + ".") || r.hasPrefix(l + ".") {
+        if l == r {
             return true
         }
-        let lParent = parentBundleIdentifier(for: l)?.lowercased()
-        let rParent = parentBundleIdentifier(for: r)?.lowercased()
-        if let lp = lParent, r == lp || r.hasPrefix(lp + ".") {
-            return true
+        if l.hasPrefix("com.apple.") || r.hasPrefix("com.apple.") {
+            return false
         }
-        if let rp = rParent, l == rp || l.hasPrefix(rp + ".") {
-            return true
-        }
-        if let lp = lParent, let rp = rParent, lp == rp {
-            return true
-        }
-        return false
+        return isDirectCompanionHelper(l, r)
     }
 }
 

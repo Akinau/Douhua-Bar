@@ -321,13 +321,14 @@ public final class PersistenceStore: Sendable {
         // Preserve legacy / simple `"ItemSections"` dict support.
         if let sections = raw["ItemSections"] as? [String: String] {
             for (bundleKey, secName) in sections {
+                guard let normalizedKey = normalizeBartenderKey(bundleKey) else { continue }
                 switch secName.lowercased() {
                 case "hidden", "folded":
-                    profile.itemSections[bundleKey] = .hidden
+                    profile.itemSections[normalizedKey] = .hidden
                 case "alwayshidden", "always-hidden", "vaulted":
-                    profile.itemSections[bundleKey] = .alwaysHidden
+                    profile.itemSections[normalizedKey] = .alwaysHidden
                 default:
-                    profile.itemSections[bundleKey] = .alwaysShown
+                    profile.itemSections[normalizedKey] = .alwaysShown
                 }
             }
         }
@@ -351,8 +352,20 @@ public final class PersistenceStore: Sendable {
         let data = try Data(contentsOf: sourceURL)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let bundle = try? decoder.decode(DouhuaBarExportBundle.self, from: data) {
+        struct ImportProbe: Decodable {
+            let formatVersion: Int?
+            let profiles: [BarProfile]?
+        }
+        let probe = try decoder.decode(ImportProbe.self, from: data)
+        if probe.formatVersion != nil {
+            let bundle = try decoder.decode(DouhuaBarExportBundle.self, from: data)
+            guard !bundle.settings.profiles.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             return bundle.settings
+        }
+        guard let profiles = probe.profiles, !profiles.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
         }
         return try decoder.decode(DouhuaBarSettings.self, from: data)
     }

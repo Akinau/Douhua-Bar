@@ -158,6 +158,31 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
             return nil
         }
     }
+
+    func searchKeywords(_ l10n: L10n) -> String {
+        switch self {
+        case .general:
+            return "\(l10n.generalSubtitle) 开机 启动 登录 语言 悬停 延迟 滚轮 隐藏 引擎 更新 引导 launch login language hover delay scroll engine quit"
+        case .menuBar:
+            return "\(l10n.menuBarTabSubtitle) 预览 间距 间隔 分组 溢出 停用 捕获 spacing spacer overflow disabled recapture"
+        case .douhuaBar:
+            return "悬浮栏 圆角 图标 主题 玻璃 floating bar theme radius icon size"
+        case .styling:
+            return "样式 颜色 透明 胶囊 边框 tint color opacity pill border"
+        case .automation:
+            return "预设 配置 触发 电池 深色 外接 麦克风 会议 profile trigger battery dark display microphone screen sharing"
+        case .hotkeys:
+            return "热键 快捷键 键盘 冲突 鼠标 右键 hotkey shortcut keyboard gesture"
+        case .hygiene:
+            return "进程 内存 清理 退出 process memory cpu hygiene quit"
+        case .toppings:
+            return "小料铺 刘海 胶囊 端口 通知 提示音 暂存 AI agent port notch island sound"
+        case .privacy:
+            return "权限 辅助功能 屏幕录制 快照 备份 导入 导出 诊断 日志 脱敏 恢复 重置 permission accessibility screen recording snapshot backup import export diagnostics log privacy reset"
+        case .about:
+            return "关于 版本 许可 GitHub about version license"
+        }
+    }
 }
 
 private struct SettingsRootView: View {
@@ -168,7 +193,14 @@ private struct SettingsRootView: View {
     private var filteredTabs: [SettingsTab] {
         let q = sidebarQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return SettingsTab.allCases }
-        return SettingsTab.allCases.filter { $0.title(appState.l10n).lowercased().contains(q) }
+        let l10n = appState.l10n
+        return SettingsTab.allCases.filter {
+            LayoutClassifier.fuzzyTextScore(
+                query: q,
+                primary: $0.title(l10n),
+                corpus: "\($0.title(l10n)) \($0.searchKeywords(l10n))"
+            ) > 0
+        }
     }
 
     var body: some View {
@@ -687,6 +719,30 @@ private struct GeneralTabView: View {
 
                     Toggle(l10n.hoverTriggerToggle, isOn: $appState.settings.enableHoverTrigger)
                         .onChange(of: appState.settings.enableHoverTrigger) { _, _ in appState.saveSettings() }
+
+                    if appState.settings.enableHoverTrigger {
+                        HStack(spacing: 10) {
+                            Text(l10n.hoverDelayLabel)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(appState.settings.hoverTriggerDelayMs) },
+                                    set: {
+                                        appState.settings.hoverTriggerDelayMs = Int($0.rounded())
+                                        appState.scheduleSave()
+                                    }
+                                ),
+                                in: 60...1000,
+                                step: 20
+                            )
+                            Text("\(String(appState.settings.hoverTriggerDelayMs)) ms")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 58, alignment: .trailing)
+                        }
+                        .padding(.leading, 18)
+                    }
 
                     Toggle(l10n.scrollTriggerToggle, isOn: $appState.settings.enableScrollTrigger)
                         .onChange(of: appState.settings.enableScrollTrigger) { _, _ in appState.saveSettings() }
@@ -2665,10 +2721,12 @@ private struct ToppingsTabView: View {
                                     Text("\(port.processName) (PID \(String(port.pid)))")
                                         .font(.system(size: 12))
                                     Spacer()
-                                    Button(l10n.openInBrowserBtn) {
-                                        appState.toppingsService.openPortInBrowser(port.port)
+                                    if ToppingsService.isSafeHTTPBrowserPort(port: port.port, processName: port.processName) {
+                                        Button(l10n.openInBrowserBtn) {
+                                            appState.toppingsService.openPortInBrowser(port.port, processName: port.processName)
+                                        }
+                                        .controlSize(.mini)
                                     }
-                                    .controlSize(.mini)
                                     Button(l10n.killPortBtn) {
                                         appState.toppingsService.confirmAndReleasePort(port, l10n: l10n)
                                     }

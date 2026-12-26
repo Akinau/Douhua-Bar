@@ -14,6 +14,7 @@ enum HotkeySlot: UInt32, CaseIterable {
 @MainActor
 final class GlobalHotkeyManager {
     private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
+    private var registeredCombos: [HotkeySlot: ShortcutKeyCombo] = [:]
     private var eventHandlerRef: EventHandlerRef?
     private var handlers: [HotkeySlot: @MainActor () -> Void] = [:]
     private(set) var failedSlots: Set<HotkeySlot> = []
@@ -55,6 +56,7 @@ final class GlobalHotkeyManager {
             UnregisterEventHotKey(ref)
         }
         hotKeyRefs.removeAll()
+        registeredCombos.removeAll()
         failedSlots.removeAll()
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -63,11 +65,15 @@ final class GlobalHotkeyManager {
     }
 
     private func register(slot: HotkeySlot, combo: ShortcutKeyCombo) {
+        if registeredCombos[slot] == combo && (combo.isDisabled || hotKeyRefs[slot] != nil) {
+            return
+        }
         failedSlots.remove(slot)
         if let existing = hotKeyRefs[slot] {
             UnregisterEventHotKey(existing)
             hotKeyRefs.removeValue(forKey: slot)
         }
+        registeredCombos[slot] = combo
 
         guard !combo.isDisabled else { return }
 

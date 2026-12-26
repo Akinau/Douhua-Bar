@@ -31,21 +31,30 @@ final class MenuBarAppearanceOverlayController {
         var screenRightValues: [CGDirectDisplayID: Double] = [:]
         var screenLeftValues: [CGDirectDisplayID: Double] = [:]
 
+        let relativeLeftWidth: Double? = {
+            guard let appMax = leftAppMenuMaxX,
+                  let ownerScreen = activeScreens.first(where: {
+                      Double($0.frame.minX) <= appMax && appMax <= Double($0.frame.maxX)
+                  }) else {
+                return nil
+            }
+            return max(80.0, appMax - Double(ownerScreen.frame.minX))
+        }()
+
         for screen in activeScreens {
             guard let id = displayID(for: screen) else { continue }
             let minX = visibleRightItemFrames
-                .filter { $0.midX >= screen.frame.minX && $0.midX <= screen.frame.maxX }
+                .filter { ScreenMenuBarBounds.quartzScreen(for: $0, in: activeScreens) == screen }
                 .map { Double($0.minX) }
                 .min()
             if let minX {
                 screenRightValues[id] = minX
                 perScreenRightMinX[id] = Int(minX.rounded())
             }
-            if let appMax = leftAppMenuMaxX,
-               appMax >= Double(screen.frame.minX),
-               appMax <= Double(screen.frame.maxX) {
-                screenLeftValues[id] = appMax
-                perScreenLeftMaxX[id] = Int(appMax.rounded())
+            if let relWidth = relativeLeftWidth {
+                let mapped = min(Double(screen.frame.maxX) - 120.0, Double(screen.frame.minX) + relWidth)
+                screenLeftValues[id] = mapped
+                perScreenLeftMaxX[id] = Int(mapped.rounded())
             }
         }
 

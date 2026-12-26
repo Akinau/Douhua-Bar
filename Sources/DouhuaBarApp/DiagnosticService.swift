@@ -228,7 +228,7 @@ enum DiagnosticService {
     private static let launchDate = Date()
 
     @MainActor
-    static func collectPayload(from appState: AppState, includeRawMenuTitles: Bool = false) -> DiagnosticSnapshotPayload {
+    static func collectPayload(from appState: AppState, includeRawMenuTitles: Bool = false) async -> DiagnosticSnapshotPayload {
         let now = Date()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -238,15 +238,43 @@ enum DiagnosticService {
         stampFormatter.dateFormat = "yyyyMMdd-HHmmss"
         let bundleFolderName = "DouhuaBar-Diagnostics-\(stampFormatter.string(from: now))"
 
-        let rawWindowsResult = collectRawMenuBarWindows(includeRawMenuTitles: includeRawMenuTitles)
-        let axResult = collectRawAXExtras(
-            from: appState.items,
-            rawWindows: rawWindowsResult.rows,
-            includeRawMenuTitles: includeRawMenuTitles
-        )
+        let itemsSnapshot = appState.items
+        let appEntriesSnapshot = Array(RunningAppCache.shared.entriesByPID.values)
+        let entriesByPIDSnapshot = RunningAppCache.shared.entriesByPID
+        let entriesByBundleLowerSnapshot = RunningAppCache.shared.entriesByBundleLower
+
+        let offMain = await withCheckedContinuation { (continuation: CheckedContinuation<(
+            windows: [DiagnosticRawMenuBarWindow],
+            cgsCount: Int?,
+            axEntries: [DiagnosticAXProcessExtras],
+            axNote: String
+        ), Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rawWindowsResult = collectRawMenuBarWindows(
+                    includeRawMenuTitles: includeRawMenuTitles,
+                    entriesByPID: entriesByPIDSnapshot
+                )
+                let axResult = collectRawAXExtras(
+                    from: itemsSnapshot,
+                    rawWindows: rawWindowsResult.rows,
+                    includeRawMenuTitles: includeRawMenuTitles,
+                    entriesByPID: entriesByPIDSnapshot,
+                    entriesByBundleLower: entriesByBundleLowerSnapshot
+                )
+                continuation.resume(returning: (
+                    rawWindowsResult.rows,
+                    rawWindowsResult.cgsCount,
+                    axResult.entries,
+                    axResult.note
+                ))
+            }
+        }
+        let rawWindowsResult = (rows: offMain.windows, cgsCount: offMain.cgsCount)
+        let axResult = (entries: offMain.axEntries, note: offMain.axNote)
         let runningApps = collectRelevantRunningApps(
-            catalogItems: appState.items,
-            rawWindows: rawWindowsResult.rows
+            catalogItems: itemsSnapshot,
+            rawWindows: rawWindowsResult.rows,
+            allEntries: appEntriesSnapshot
         )
 
         let deviceEnv = collectDeviceEnvironment(generatedAtISO: iso.string(from: now), appState: appState)
@@ -584,8 +612,10 @@ enum DiagnosticService {
 
     // MARK: - WindowServer & AX Raw Dumps
 
-    @MainActor
-    private static func collectRawMenuBarWindows(includeRawMenuTitles: Bool) -> (rows: [DiagnosticRawMenuBarWindow], cgsCount: Int?) {
+    private nonisolated static func collectRawMenuBarWindows(
+        includeRawMenuTitles: Bool,
+        entriesByPID: [Int32: RunningAppCache.Entry]
+    ) -> (rows: [DiagnosticRawMenuBarWindow], cgsCount: Int?) {
         let cgsIDs = WindowServerBridge.fetchMenuBarWindowIDs()
         let cgsSet = Set(cgsIDs ?? [])
         let infoList = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
@@ -607,7 +637,7 @@ enum DiagnosticService {
             }
 
             let lowerOwner = ownerName.lowercased()
-            let bundleID = RunningAppCache.shared.entry(forPID: ownerPID)?.bundleIdentifier ?? ""
+            let bundleID = entriesByPID[ownerPID]?.bundleIdentifier ?? RunningAppCache.bundleID(forPID: ownerPID) ?? ""
             let lowerBundle = bundleID.lowercased()
             let inCGS = cgsSet.contains(windowID)
             let isInterestingOwner = lowerOwner.contains("control")
@@ -648,11 +678,12 @@ enum DiagnosticService {
         return (rows, cgsIDs?.count)
     }
 
-    @MainActor
-    private static func collectRawAXExtras(
+    private nonisolated static func collectRawAXExtras(
         from catalogItems: [MenuBarItemSnapshot],
         rawWindows: [DiagnosticRawMenuBarWindow],
-        includeRawMenuTitles: Bool
+        includeRawMenuTitles: Bool,
+        entriesByPID: [Int32: RunningAppCache.Entry],
+        entriesByBundleLower: [String: RunningAppCache.Entry]
     ) -> (entries: [DiagnosticAXProcessExtras], note: String) {
         guard AXIsProcessTrusted() else {
             return ([], "Skipped: Accessibility permission not granted (no prompt triggered).")
@@ -666,7 +697,7 @@ enum DiagnosticService {
             pids.insert(row.ownerPID)
         }
         for key in ["com.apple.controlcenter", "com.apple.systemuiserver", "com.apple.focus", "com.apple.menubaragent"] {
-            if let entry = RunningAppCache.shared.entriesByBundleLower[key], entry.pid > 0 {
+            if let entry = entriesByBundleLower[key], entry.pid > 0 {
                 pids.insert(entry.pid)
             }
         }
@@ -676,7 +707,7 @@ enum DiagnosticService {
         out.reserveCapacity(sortedPIDs.count)
 
         for pid in sortedPIDs {
-            let appEntry = RunningAppCache.shared.entry(forPID: pid)
+            let appEntry = entriesByPID[pid]
             let appElement = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appElement, 0.25)
 
@@ -754,14 +785,16 @@ enum DiagnosticService {
         return (out, "Collected from \(out.count) processes with AXExtrasMenuBar access or non-trivial status.")
     }
 
-    @MainActor
     private static func collectRelevantRunningApps(
         catalogItems: [MenuBarItemSnapshot],
-        rawWindows: [DiagnosticRawMenuBarWindow]
+        rawWindows: [DiagnosticRawMenuBarWindow],
+        allEntries: [RunningAppCache.Entry]
     ) -> [DiagnosticRunningAppInfo] {
         var relevantPIDs = Set<Int32>()
-        for item in catalogItems where item.pid > 0 {
-            relevantPIDs.insert(item.pid)
+        var catalogBundlesLower = Set<String>()
+        for item in catalogItems {
+            if item.pid > 0 { relevantPIDs.insert(item.pid) }
+            if !item.bundleIdentifier.isEmpty { catalogBundlesLower.insert(item.bundleIdentifier.lowercased()) }
         }
         for row in rawWindows where row.ownerPID > 0 {
             relevantPIDs.insert(row.ownerPID)
@@ -771,19 +804,20 @@ enum DiagnosticService {
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
         var instanceCounts: [String: Int] = [:]
-        for entry in RunningAppCache.shared.entriesByPID.values {
+        for entry in allEntries {
             if let bid = entry.bundleIdentifier?.lowercased(), !bid.isEmpty, entry.activationPolicy != .prohibited {
                 instanceCounts[bid, default: 0] += 1
             }
         }
 
         var rows: [DiagnosticRunningAppInfo] = []
-        for entry in RunningAppCache.shared.entriesByPID.values {
-            let isRelevant = relevantPIDs.contains(entry.pid)
-                || entry.activationPolicy == .accessory
-                || entry.activationPolicy == .regular
-            guard isRelevant else { continue }
+        for entry in allEntries {
             let bid = entry.bundleIdentifier ?? ""
+            let bidLower = bid.lowercased()
+            let isCompanionOfCatalogItem = !bidLower.isEmpty && catalogBundlesLower.contains {
+                BundleIdentityMatcher.isDirectCompanionHelper($0, bidLower)
+            }
+            guard relevantPIDs.contains(entry.pid) || isCompanionOfCatalogItem else { continue }
             let policyName: String
             switch entry.activationPolicy {
             case .regular: policyName = "regular"

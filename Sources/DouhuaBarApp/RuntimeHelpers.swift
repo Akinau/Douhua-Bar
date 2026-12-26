@@ -27,24 +27,55 @@ enum ScreenMenuBarBounds {
         return screens.map { Double($0.frame.minX) }.min() ?? 0.0
     }
 
-    /// Returns true if a menu bar item's horizontal center falls within any connected screen's horizontal span.
+    /// Converts an AppKit screen frame into global Quartz (top-left origin) display coordinates.
+    static func quartzFrame(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        CGRect(
+            x: screen.frame.minX,
+            y: primaryHeight - screen.frame.maxY,
+            width: screen.frame.width,
+            height: screen.frame.height
+        )
+    }
+
+    /// Resolves the NSScreen containing a Quartz-coordinate rect (checks both X and Y so vertically stacked displays never mix).
+    static func quartzScreen(for rect: CGRect, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
+        guard !screens.isEmpty else { return nil }
+        let primaryH = screens[0].frame.height
+        var containingFallback: NSScreen?
+        for screen in screens {
+            let qFrame = quartzFrame(of: screen, primaryHeight: primaryH)
+            let matchesX = qFrame.minX - 2.0 <= rect.midX && rect.midX <= qFrame.maxX + 2.0
+            guard matchesX else { continue }
+            if qFrame.minY - 16.0 <= rect.midY && rect.midY <= qFrame.minY + 96.0 {
+                return screen
+            }
+            if containingFallback == nil && qFrame.minY - 16.0 <= rect.midY && rect.midY <= qFrame.maxY + 16.0 {
+                containingFallback = screen
+            }
+        }
+        return containingFallback
+    }
+
+    /// Resolves the NSScreen intersecting an AppKit-coordinate frame (such as `NSWindow.frame`).
+    static func appKitScreen(forAppKitRect rect: CGRect, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
+        guard rect.width > 1.5 else { return nil }
+        return screens.first { $0.frame.insetBy(dx: -2.0, dy: -4.0).intersects(rect) }
+    }
+
+    /// Returns true if a Quartz-coordinate menu bar item falls within any connected screen's X and Y bounds.
     static func isOnscreen(_ rect: CodableRect) -> Bool {
         guard rect.width > 1.5 else { return false }
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return rect.x >= -2.0 }
-        return screens.contains { screen in
-            Double(screen.frame.minX) - 2.0 <= rect.midX && rect.midX <= Double(screen.frame.maxX) + 2.0
-        }
+        return quartzScreen(for: rect.cgRect, in: screens) != nil
     }
 
-    /// Returns true if a CGRect's horizontal center falls within any connected screen's horizontal span.
+    /// Returns true if a Quartz-coordinate CGRect falls within any connected screen's X and Y bounds.
     static func isOnscreen(_ rect: CGRect) -> Bool {
         guard rect.width > 1.5 else { return false }
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return rect.minX >= -2.0 }
-        return screens.contains { screen in
-            screen.frame.minX - 2.0 <= rect.midX && rect.midX <= screen.frame.maxX + 2.0
-        }
+        return quartzScreen(for: rect, in: screens) != nil
     }
 }
 
@@ -64,7 +95,8 @@ final class RunningAppCache {
 
     static let shared = RunningAppCache()
 
-    private nonisolated static let pidToBundleLock = OSAllocatedUnfairLock<[Int32: String]>(initialState: [:])
+    private nonisolated static let pidToBundleLock = OSAllocatedUnfairLock<[Int32: String?]>(initialState: [:])
+    private nonisolated static let pidToBundleLimit = 4096
 
     private(set) var entriesByPID: [Int32: Entry] = [:]
     private(set) var entriesByBundleLower: [String: Entry] = [:]
@@ -82,18 +114,28 @@ final class RunningAppCache {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             Task { @MainActor in
-                self?.rebuild()
+                if let app {
+                    self?.recordLaunch(app)
+                } else {
+                    self?.rebuild()
+                }
             }
         }
         terminateObserver = nc.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
             Task { @MainActor in
-                self?.rebuild()
+                if let pid, pid > 0 {
+                    self?.recordTermination(pid: pid)
+                } else {
+                    self?.rebuild()
+                }
             }
         }
     }
@@ -130,14 +172,35 @@ final class RunningAppCache {
     }
 
     func recordTermination(pid: Int32) {
-        guard let removed = entriesByPID.removeValue(forKey: pid) else { return }
+        guard let removed = entriesByPID.removeValue(forKey: pid) else {
+            Self.pidToBundleLock.withLock { _ = $0.removeValue(forKey: pid) }
+            return
+        }
         Self.pidToBundleLock.withLock { _ = $0.removeValue(forKey: pid) }
         if let bid = removed.bundleIdentifier, !bid.isEmpty {
-            let stillRunningSameBundle = entriesByPID.values.contains {
-                $0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame
-            }
-            if !stillRunningSameBundle {
-                let lower = bid.lowercased()
+            let lower = bid.lowercased()
+            let surviving = entriesByPID.values
+                .filter { $0.bundleIdentifier?.caseInsensitiveCompare(bid) == .orderedSame }
+                .sorted { lhs, rhs in
+                    let lDate = lhs.launchDate ?? .distantPast
+                    let rDate = rhs.launchDate ?? .distantPast
+                    if lDate != rDate { return lDate < rDate }
+                    return lhs.pid < rhs.pid
+                }
+                .first
+            if let surviving {
+                entriesByBundleLower[lower] = surviving
+                if let path = surviving.bundlePath {
+                    appPathsByBundleLower[lower] = path
+                } else {
+                    appPathsByBundleLower.removeValue(forKey: lower)
+                }
+                if let execPath = surviving.executablePath {
+                    executablePathsByBundleLower[lower] = execPath
+                } else {
+                    executablePathsByBundleLower.removeValue(forKey: lower)
+                }
+            } else {
                 entriesByBundleLower.removeValue(forKey: lower)
                 bundleIDs.remove(bid)
                 appPathsByBundleLower.removeValue(forKey: lower)
@@ -196,16 +259,19 @@ final class RunningAppCache {
         }
     }
 
-    /// Thread-safe PID -> bundleIdentifier lookup for background CGWindowList helpers.
+    /// Thread-safe PID -> bundleIdentifier lookup with negative caching for bundle-less daemons.
     nonisolated static func bundleID(forPID pid: Int32) -> String? {
         if let cached = pidToBundleLock.withLock({ $0[pid] }) {
             return cached
         }
-        if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
-            pidToBundleLock.withLock { $0[pid] = bid }
-            return bid
+        let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        pidToBundleLock.withLock { map in
+            if map.count >= pidToBundleLimit {
+                map.removeAll(keepingCapacity: true)
+            }
+            map[pid] = resolved
         }
-        return nil
+        return resolved
     }
 
     private func rebuild() {
@@ -214,7 +280,7 @@ final class RunningAppCache {
         var ids: Set<String> = []
         var paths: [String: String] = [:]
         var execPaths: [String: String] = [:]
-        var pidMap: [Int32: String] = [:]
+        var pidMap: [Int32: String?] = [:]
 
         let apps = NSWorkspace.shared.runningApplications
         byPID.reserveCapacity(apps.count)

@@ -114,7 +114,7 @@ public struct L10n: Sendable, Equatable {
         case .builtInDisplayOnly: return pick("仅使用内建屏幕时", "内蔵ディスプレイのみの時", "Built-in Display Only")
         case .externalDisplayConnected: return pick("连接外接显示器时", "外部ディスプレイ接続時", "External Display Connected")
         case .microphoneActive: return pick("麦克风占用录音时", "マイク使用中", "When Microphone is Active")
-        case .screenSharingActive: return pick("投屏 / 会议屏幕共享时", "画面共有 / 会議中", "During Screen Sharing / Call")
+        case .screenSharingActive: return pick("会议 / 演示软件前台或系统录屏时", "会議 / プレゼンアプリ最前面または画面収録中", "Conferencing / Keynote Frontmost or Screen Capture")
         case .frontmostApp(_, let name): return pick("打开 \(name) 时", "\(name) が最前面の時", "When \(name) is Frontmost")
         }
     }
@@ -165,7 +165,19 @@ public struct L10n: Sendable, Equatable {
     public var disabledItemsHint: String { pick("这些项目已在 macOS 系统设置中隐藏，Douhua Bar 无法控制；可点击前往开启。", "システム設定で非表示に設定されています。クリックで設定を開けます。", "Hidden in macOS System Settings. Open System Settings to re-enable them.") }
     public var openSystemMenuBarSettingsBtn: String { pick("打开系统控制中心设置", "システム設定を開く", "Open Control Center Settings") }
     public var spacingTitle: String { pick("菜单栏项目间距", "メニューバー項目の間隔", "Menu Bar Item Spacing") }
-    public var spacingHint: String { pick("调整 macOS 全局状态栏图标间距（修改后重新登录生效，可显著缓解刘海屏拥挤）。", "メニューバーアイコンの間隔を調整します（再ログイン後に全アプリへ反映）。", "Adjust macOS menu bar item spacing (log out & back in to apply across all apps).") }
+    public var spacingHint: String { pick("修改 macOS 系统全局状态栏间距（重新登录后生效；退出或卸载本应用后仍会保留，卸载前请先切回「系统默认」）。", "macOS 全体のメニューバー間隔を変更します（再ログイン後に反映。アンインストール前に「システム標準」へ戻してください）。", "Modifies the global macOS menu bar spacing (re-login to apply; persists after quitting—reset to System Default before uninstalling).") }
+    public var launchAtLoginApprovalBanner: String { pick("请在「系统设置 → 通用 → 登录项」中允许 Douhua Bar 开机启动", "「システム設定 → 一般 → ログイン項目」で Douhua Bar を許可してください", "Please allow Douhua Bar under System Settings → General → Login Items") }
+    public var urlActionFocus: String { pick("切换豆花专注模式", "フォーカスモード切替", "Toggle Douhua Focus Mode") }
+    public var urlActionNotify: String { pick("显示外部通知胶囊", "外部通知カプセルを表示", "Show External Notification") }
+    public var toppingsIslandEmptyHint: String { pick("暂无内容 · 拖入文件或启用 AI Live Hub 后会显示在这里", "項目なし · ファイルのドロップや AI Live Hub 有効化でここに表示されます", "Nothing here yet · Drop files or enable AI Live Hub to see activity") }
+    public var fileDropBowlSource: String { pick("暂存豆花碗", "ドロップボウル", "Drop Bowl") }
+    public func fileStagedSingle(_ name: String) -> String { pick("已暂存 \(name)", "\(name) を一時保管しました", "Staged \(name)") }
+    public func fileStagedCount(_ count: Int) -> String { pick("已暂存 \(count) 个文件", "\(count) 個のファイルを一時保管しました", "Staged \(count) files") }
+    public var testAgentNoticeTitle: String { pick("AI Agent 任务完成 · 等待确认", "AI Agent タスク完了 · 確認待ち", "AI Agent task finished · awaiting review") }
+    public func devServerStartedTitle(_ port: Int, _ proc: String) -> String { pick(":\(port) \(proc) 已启动", ":\(port) \(proc) が起動しました", ":\(port) \(proc) started") }
+    public func cliAgentSessionStartedTitle(_ source: String) -> String { pick("\(source) 会话已启动", "\(source) セッション開始", "\(source) session started") }
+    public func cliAgentSessionFinishedTitle(_ source: String) -> String { pick("\(source) 任务已结束 · 请查看终端", "\(source) タスク終了 · ターミナルを確認してください", "\(source) task ended · check terminal") }
+    public func buildTaskFinishedTitle(_ label: String, _ seconds: Int) -> String { pick("\(label) 构建/任务已完成 (\(seconds)s)", "\(label) ビルド完了 (\(seconds)s)", "\(label) build finished (\(seconds)s)") }
     public var menuBarPlistAccessTitle: String { pick("菜单栏访问权限 (MenuBar.plist)", "メニューバーアクセス (MenuBar.plist)", "Menu Bar Access (MenuBar.plist)") }
     public var menuBarPlistAccessDesc: String {
         pick(

@@ -13,57 +13,78 @@ struct AXSubMenuIndexTarget: Sendable {
     let box: AXElementBox
 }
 
-/// Non-blocking, 150ms-timeout-protected actor that lazily indexes sub-menu items of status bar extras.
-actor AXSubMenuIndexer {
+/// Non-blocking, 150ms-timeout-protected indexer running blocking AX IPC on a dedicated serial queue
+/// (never stalling Swift's cooperative thread pool when a third-party app hangs).
+final class AXSubMenuIndexer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.douhuabar.ax.submenu", qos: .utility)
     private var actionElementsByNodeID: [String: AXElementBox] = [:]
-    private(set) var cachedNodes: [SubMenuActionNode] = []
+    private var cachedNodes: [SubMenuActionNode] = []
     private var lastIndexDate: Date = .distantPast
 
     func refreshIfStale(
         targets: [AXSubMenuIndexTarget],
         force: Bool = false
     ) async -> [SubMenuActionNode] {
-        guard AXIsProcessTrusted() else {
-            cachedNodes = []
-            actionElementsByNodeID = [:]
-            return []
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                guard AXIsProcessTrusted() else {
+                    self.cachedNodes = []
+                    self.actionElementsByNodeID = [:]
+                    continuation.resume(returning: [])
+                    return
+                }
+
+                if !force && Date().timeIntervalSince(self.lastIndexDate) < 45 && !self.cachedNodes.isEmpty {
+                    continuation.resume(returning: self.cachedNodes)
+                    return
+                }
+
+                var collected: [SubMenuActionNode] = []
+                var newMap: [String: AXElementBox] = [:]
+                var visited: [AXUIElement] = []
+
+                for target in targets {
+                    let item = target.item
+                    let root = target.box.element
+                    // 150ms IPC timeout prevents frozen third-party apps from hanging Douhua Bar.
+                    AXUIElementSetMessagingTimeout(root, 0.15)
+                    self.crawlChildren(
+                        element: root,
+                        itemCanonicalID: item.key.canonicalID,
+                        ownerName: item.ownerName,
+                        path: [item.displayName],
+                        depth: 0,
+                        maxDepth: 5,
+                        visited: &visited,
+                        output: &collected,
+                        handleMap: &newMap
+                    )
+                }
+
+                self.cachedNodes = collected
+                self.actionElementsByNodeID = newMap
+                self.lastIndexDate = Date()
+                continuation.resume(returning: collected)
+            }
         }
-
-        if !force && Date().timeIntervalSince(lastIndexDate) < 45 && !cachedNodes.isEmpty {
-            return cachedNodes
-        }
-
-        var collected: [SubMenuActionNode] = []
-        var newMap: [String: AXElementBox] = [:]
-
-        for target in targets {
-            let item = target.item
-            let root = target.box.element
-            // 150ms IPC timeout prevents frozen third-party apps from hanging Douhua Bar.
-            AXUIElementSetMessagingTimeout(root, 0.15)
-            crawlChildren(
-                element: root,
-                itemCanonicalID: item.key.canonicalID,
-                ownerName: item.ownerName,
-                path: [item.displayName],
-                depth: 0,
-                maxDepth: 3,
-                output: &collected,
-                handleMap: &newMap
-            )
-        }
-
-        cachedNodes = collected
-        actionElementsByNodeID = newMap
-        lastIndexDate = Date()
-        return collected
     }
 
-    func performAction(nodeID: String) -> Bool {
-        guard let box = actionElementsByNodeID[nodeID] else { return false }
-        AXUIElementSetMessagingTimeout(box.element, 0.15)
-        let err = AXUIElementPerformAction(box.element, kAXPressAction as CFString)
-        return err == .success
+    func performAction(nodeID: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, let box = self.actionElementsByNodeID[nodeID] else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                AXUIElementSetMessagingTimeout(box.element, 0.15)
+                let err = AXUIElementPerformAction(box.element, kAXPressAction as CFString)
+                continuation.resume(returning: err == .success)
+            }
+        }
     }
 
     private func crawlChildren(
@@ -73,16 +94,21 @@ actor AXSubMenuIndexer {
         path: [String],
         depth: Int,
         maxDepth: Int,
+        visited: inout [AXUIElement],
         output: inout [SubMenuActionNode],
         handleMap: inout [String: AXElementBox]
     ) {
-        guard depth < maxDepth, output.count < 800 else { return }
+        guard depth < maxDepth, output.count < 800, visited.count < 2400 else { return }
 
         var childrenRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef)
         guard status == .success, let children = childrenRef as? [AXUIElement] else { return }
 
         for child in children {
+            guard output.count < 800, visited.count < 2400 else { return }
+            if visited.contains(where: { CFEqual($0, child) }) { continue }
+            visited.append(child)
+
             AXUIElementSetMessagingTimeout(child, 0.15)
             let role = copyString(child, attr: kAXRoleAttribute as CFString) ?? ""
 
@@ -92,8 +118,9 @@ actor AXSubMenuIndexer {
                     itemCanonicalID: itemCanonicalID,
                     ownerName: ownerName,
                     path: path,
-                    depth: depth,
+                    depth: depth + 1,
                     maxDepth: maxDepth,
+                    visited: &visited,
                     output: &output,
                     handleMap: &handleMap
                 )
@@ -128,6 +155,7 @@ actor AXSubMenuIndexer {
                     path: nextPath,
                     depth: depth + 1,
                     maxDepth: maxDepth,
+                    visited: &visited,
                     output: &output,
                     handleMap: &handleMap
                 )

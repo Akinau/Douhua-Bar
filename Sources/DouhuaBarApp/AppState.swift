@@ -138,26 +138,30 @@ final class AppState {
     private var autoCollapseTask: Task<Void, Never>?
     private var inlineOutsideClickMonitor: Any?
     private var showForUpdatesTask: Task<Void, Never>?
+    private var showForUpdatesNativeLease: UUID?
+    private var showForUpdatesCCLease: UUID?
+    private var showForUpdatesGeneration: UInt64 = 0
     private var postTransitionSnapshotTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
     private var backgroundScanTask: Task<Void, Never>?
     private var windowChangeDebounceTask: Task<Void, Never>?
     private var launchProbeTasksByPID: [Int32: (id: UUID, task: Task<Void, Never>)] = [:]
     private var pendingShowForUpdatesItems: [MenuBarItemSnapshot] = []
+    private let topologyDiskQueue = DispatchQueue(label: "com.douhuabar.topology.disk", qos: .utility)
     var isFloatingBarOpenedByShowForUpdates: Bool = false
     var includeRawMenuTitlesInDiagnostics: Bool = false
     private var signalSources: [DispatchSourceSignal] = []
     private var lastKnownItemsByCanonicalKey: [String: MenuBarItemSnapshot] = [:]
     private var lastEvaluatedContext: SystemContextSnapshot?
-    private var isSettingsWindowOpen: Bool = false
+    private(set) var isSettingsWindowOpen: Bool = false
     private var isSettingsMenuBarPreviewActive: Bool = true
     var isSettingsWindowVisiblyOnScreenProvider: (() -> Bool)?
     private(set) var isOnboardingWindowOpen: Bool = false
     private var isHidingApplicationMenus: Bool = false
-    private var isTemporarilyActivatingItem: Bool = false
-    private var isBootstrappingHiddenGlyphs: Bool = false
-    private var isProbingSystemOverflow: Bool = false
-    private var isProbingSystemFocus: Bool = false
+    var isTemporarilyActivatingItem: Bool = false
+    var isBootstrappingHiddenGlyphs: Bool = false
+    var isProbingSystemOverflow: Bool = false
+    var isProbingSystemFocus: Bool = false
     private var lastSystemOverflowProbeAt: Date = .distantPast
     var isExplicitQuitRequested: Bool = false
     private var preFocusMode: SeparatorDisplayMode?
@@ -179,18 +183,18 @@ final class AppState {
     private var hiddenGlyphBootstrapTask: Task<Void, Never>?
     private var runtimeAllowlistRevealFailureCounts: [String: Int] = [:]
     private var attemptedCompatBootstrapBundlesThisSession: Set<String> = []
-    private var lastObservedSystemFocusActive: Bool = false
-    private var lastObservedFocusGlyph: NSImage?
-    private var lastObservedFocusTitle: String = ""
-    private var lastObservedFocusFallbackSymbol: String = "moon.fill"
+    var lastObservedSystemFocusActive: Bool = false
+    var lastObservedFocusGlyph: NSImage?
+    var lastObservedFocusTitle: String = ""
+    var lastObservedFocusFallbackSymbol: String = "moon.fill"
     private var lastFocusBannerProbeAt: Date = .distantPast
     private var sawFocusBannerPreviously: Bool = false
     private var dndStateObservers: [NSObjectProtocol] = []
     private var lastHeavyPermissionsRefreshAt: Date = .distantPast
     private var hasRefreshedHiddenGlyphsThisSession: Bool = false
-    private var focusMirrorSuspendTask: Task<Void, Never>?
-    private var delayedFocusOffVerificationTask: Task<Void, Never>?
-    private var lastExplicitFocusDeactivatedAt: Date = .distantPast
+    var focusMirrorSuspendTask: Task<Void, Never>?
+    var delayedFocusOffVerificationTask: Task<Void, Never>?
+    var lastExplicitFocusDeactivatedAt: Date = .distantPast
     private var lastConcealmentDriftHealAtByBundle: [String: Date] = [:]
     private var concealmentTransitionGraceUntilByBundleLower: [String: Date] = [:]
     private var pendingLaunchGlyphCaptureUntilByBundleLower: [String: Date] = [:]
@@ -200,7 +204,7 @@ final class AppState {
     private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var reorderTail: Task<Void, Never>?
     private var didShutdown = false
-    private var isConfirmingURLAction = false
+    var isConfirmingURLAction = false
     private var pendingLoadFailureMessage: String?
     var failedHotkeySlots: Set<HotkeySlot> = []
     private var pendingRefreshNeedsSnapshots: Bool = false
@@ -215,7 +219,22 @@ final class AppState {
     private var lastSavedTopology: [String: [PersistedStatusItemTemplate]] = [:]
     private var lastDiagScanSignature: String = ""
 
-    private var isAnySnapshotUIOpen: Bool {
+    var hasActiveMenuBarTransition: Bool {
+        isReordering
+            || isTemporarilyActivatingItem
+            || isBootstrappingHiddenGlyphs
+            || isProbingSystemFocus
+            || isProbingSystemOverflow
+    }
+
+    var platformStrategy: MenuBarPlatformStrategy {
+        MenuBarPlatformStrategy.resolve(
+            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+            isMenuBarClientCoreAvailable: NativeAssessmentHidingService.isAvailable
+        )
+    }
+
+    var isAnySnapshotUIOpen: Bool {
         isSettingsWindowOpen || isFloatingBarVisible || isCommandBarVisible
     }
 
@@ -326,13 +345,15 @@ final class AppState {
             lastSavedTopology = persistedTopologyByBundleLower
             let snapshot = persistedTopologyByBundleLower
             let storeRef = store
-            Task.detached(priority: .utility) {
+            topologyDiskQueue.async {
                 storeRef.saveKnownTopology(snapshot)
             }
         }
     }
 
     func start() {
+        launchAtLogin.reconcileFallbackPlistPathIfNeeded()
+        toppingsService.currentL10n = l10n
         refreshPermissions(force: true)
 
         separatorEngine.onMainToggleLeftClick = { [weak self] optionPressed in
@@ -704,7 +725,7 @@ final class AppState {
         didShutdown = true
         autoCollapseTask?.cancel()
         removeInlineOutsideClickMonitor()
-        showForUpdatesTask?.cancel()
+        cancelShowForUpdatesReveal(restoreHiding: false)
         backgroundScanTask?.cancel()
         windowChangeDebounceTask?.cancel()
         postTransitionSnapshotTask?.cancel()
@@ -739,7 +760,7 @@ final class AppState {
         nativeHidingService.deactivateAll()
         controlCenterVisibilityService.restoreAllAndDeactivate(
             menuBarPrefs: systemMenuBarPrefs,
-            additionalForceAllowBundles: [],
+            additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs(),
             triggerSyncNudgeForTeardown: true
         )
         DiagnosticRecorder.shared.flushSync()
@@ -947,8 +968,11 @@ final class AppState {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
-        _ = launchAtLogin.setEnabled(enabled)
+        let ok = launchAtLogin.setEnabled(enabled)
         isLaunchAtLoginEnabled = launchAtLogin.isEnabled
+        if enabled && !ok && launchAtLogin.requiresApproval {
+            statusBannerMessage = "ℹ \(l10n.launchAtLoginApprovalBanner)"
+        }
     }
 
     func refreshPermissions(force: Bool = false) {
@@ -1006,9 +1030,12 @@ final class AppState {
     }
 
     func setSpacingPreset(_ preset: MenuBarSpacingPreset) {
-        systemMenuBarPrefs.applySpacingPreset(preset)
-        spacingPreset = preset
-        statusBannerMessage = "✓ \(l10n.spacingTitle): \(l10n.spacingPresetTitle(preset))"
+        if systemMenuBarPrefs.applySpacingPreset(preset) {
+            spacingPreset = preset
+            statusBannerMessage = "✓ \(l10n.spacingTitle): \(l10n.spacingPresetTitle(preset))"
+        } else {
+            statusBannerMessage = l10n.saveFailed(l10n.spacingTitle)
+        }
     }
 
     func requestMenuBarPlistAccess(attachedTo window: NSWindow? = nil) {
@@ -1105,7 +1132,7 @@ final class AppState {
                 let fallbackSig = computeFallbackIdleScanSignature()
                 if !fallbackIdleScanInvalidated
                     && lastFallbackIdleScanSignature == fallbackSig
-                    && Date().timeIntervalSince(lastFallbackIdleScanAt) < 58.0 {
+                    && Date().timeIntervalSince(lastFallbackIdleScanAt) < platformStrategy.fallbackIdleScanSkipWindow {
                     return
                 }
             }
@@ -1950,7 +1977,7 @@ final class AppState {
         }
     }
 
-    private func effectiveNotchFloorX(for rect: CodableRect? = nil) -> Double {
+    func effectiveNotchFloorX(for rect: CodableRect? = nil) -> Double {
         let screen: NSScreen? = {
             if let rect,
                let matched = NSScreen.screens.first(where: {
@@ -2664,6 +2691,7 @@ final class AppState {
     }
 
     func toggleFocusMode() {
+        cancelShowForUpdatesReveal(restoreHiding: false)
         invalidateCatalogScanDetectors()
         attemptedDriftHealBundlesForCurrentCycle.removeAll()
         controlCenterVisibilityService.invalidateCachedHiddenState()
@@ -2716,6 +2744,7 @@ final class AppState {
     }
 
     func setDisplayMode(_ mode: SeparatorDisplayMode) {
+        cancelShowForUpdatesReveal(restoreHiding: false)
         DiagnosticRecorder.shared.record(
             .hiding,
             "Display mode changing",
@@ -2758,6 +2787,7 @@ final class AppState {
     }
 
     func resetMenuBarVisibility() {
+        cancelShowForUpdatesReveal(restoreHiding: false)
         isFocusModeActive = false
         isOverflowCollapsed = false
         isFloatingBarOpenedByShowForUpdates = false
@@ -2777,7 +2807,7 @@ final class AppState {
         nativeHidingService.deactivateAll()
         controlCenterVisibilityService.restoreAllAndDeactivate(
             menuBarPrefs: systemMenuBarPrefs,
-            additionalForceAllowBundles: allKnownBundles
+            additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
         )
         separatorEngine.isNativeHidingActive = false
         setTemporaryAppMenusHidden(false)
@@ -2933,10 +2963,23 @@ final class AppState {
         return nil
     }
 
-    func activateItem(
+    func activateItemWaitingForClick(
         _ item: MenuBarItemSnapshot,
         clickKind: MenuBarClickKind = .left,
         modifierFlags: NSEvent.ModifierFlags = []
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            activateItem(item, clickKind: clickKind, modifierFlags: modifierFlags) { ok in
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
+    func activateItem(
+        _ item: MenuBarItemSnapshot,
+        clickKind: MenuBarClickKind = .left,
+        modifierFlags: NSEvent.ModifierFlags = [],
+        onClickDelivered: (@MainActor (Bool) -> Void)? = nil
     ) {
         (onRequestHideFloatingBarImmediately ?? onRequestHideFloatingBar)?()
         isFloatingBarVisible = false
@@ -2953,7 +2996,7 @@ final class AppState {
         cleanupPendingActivationReveal(syncImmediately: false)
 
         settings.itemClickCounts[item.key.canonicalID, default: 0] += 1
-        try? store.save(settings)
+        scheduleSave(delayMs: 1200)
 
         let priorMode = displayMode
         let engine = effectiveHidingEngine
@@ -3009,6 +3052,10 @@ final class AppState {
         )
 
         activeActivationTask = Task { @MainActor [weak self] in
+            var deliveredClickResult: Bool?
+            defer {
+                onClickDelivered?(deliveredClickResult ?? false)
+            }
             guard let self else { return }
             self.isTemporarilyActivatingItem = true
             defer {
@@ -3414,6 +3461,7 @@ final class AppState {
             ) { _ in
                 temporarilyRevealed = true
             }
+            deliveredClickResult = ok
             guard self.activationGeneration == gen && !Task.isCancelled else { return }
             self.systemMonitor.recordManualDismiss()
             self.isTemporarilyActivatingItem = false
@@ -3617,7 +3665,6 @@ final class AppState {
             if targetSection == .alwaysShown {
                 automaticOverflowBundleIDs.remove(item.bundleIdentifier)
                 recentlyLaunchedBundleIDs[item.bundleIdentifier] = Date()
-                controlCenterVisibilityService.enqueueExplicitForceAllow(bundleID: item.bundleIdentifier)
             } else {
                 clearLaunchProtection(forBundleID: item.bundleIdentifier)
                 clearLaunchGlyphCaptureGrace(forBundleID: item.bundleIdentifier)
@@ -4052,6 +4099,7 @@ final class AppState {
 
     func switchProfile(to profileId: UUID) {
         guard let targetProfile = settings.profiles.first(where: { $0.id == profileId }) else { return }
+        cancelShowForUpdatesReveal(restoreHiding: false)
         isFocusModeActive = false
         preFocusMode = nil
         automaticOverflowBundleIDs.removeAll()
@@ -4301,6 +4349,7 @@ final class AppState {
         saveDebounceTask = nil
         settings.useNativeMacOS27Hiding = (settings.hidingEngine != .classicSpacer)
         catalogService.currentL10n = l10n
+        toppingsService.currentL10n = l10n
         var saveError: Error?
         do {
             try store.save(settings)
@@ -4378,7 +4427,7 @@ final class AppState {
         if engine != .controlCenterNative {
             controlCenterVisibilityService.restoreAllAndDeactivate(
                 menuBarPrefs: systemMenuBarPrefs,
-                additionalForceAllowBundles: []
+                additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
             )
         }
         if engine != .assessmentMode {
@@ -4501,13 +4550,28 @@ final class AppState {
         return "\(String(describing: displayMode))|\(settings.activeProfile.id.uuidString)|\(nativeHidingConcealedCount)|\(concealed)|\(screenSig)|\(pids)"
     }
 
-    private func effectiveLeftBarrierAndScreenMaxX() -> (leftBarrierX: Double?, screenMaxX: Double?) {
+    func effectiveLeftBarrierAndScreenMaxX() -> (leftBarrierX: Double?, screenMaxX: Double?) {
         let screen = NSScreen.main ?? NSScreen.screens.first
-        let notchRight = screen?.auxiliaryTopRightArea.map { Double($0.minX) } ?? 0.0
-        let appMenuRight = catalogService.frontmostAppMenuRightEdge().map(Double.init) ?? 0.0
-        let liveActivityRight = catalogService.lastLiveActivityFrames.map { Double($0.maxX) }.max() ?? 0.0
-        let barrier = max(notchRight, max(appMenuRight, liveActivityRight))
-        return (barrier > 20 ? barrier : nil, screen.map { Double($0.frame.maxX) })
+        let screenMinX = screen.map { Double($0.frame.minX) } ?? 0.0
+        let screenMaxX = screen.map { Double($0.frame.maxX) }
+        var barrier = screenMinX
+        if let notchRight = screen?.auxiliaryTopRightArea.map({ Double($0.minX) }) {
+            barrier = max(barrier, notchRight)
+        }
+        if let appMenuRight = catalogService.frontmostAppMenuRightEdge().map(Double.init),
+           appMenuRight >= screenMinX && appMenuRight <= (screenMaxX ?? appMenuRight) {
+            barrier = max(barrier, appMenuRight)
+        }
+        if let liveActivityRight = catalogService.lastLiveActivityFrames
+            .filter({ frame in
+                guard let screen else { return true }
+                return ScreenMenuBarBounds.quartzScreen(for: frame) == screen
+            })
+            .map({ Double($0.maxX) })
+            .max() {
+            barrier = max(barrier, liveActivityRight)
+        }
+        return (barrier > screenMinX + 20.0 ? barrier : nil, screenMaxX)
     }
 
     private func runningAppPathsByBundleLowercase() -> [String: String] {
@@ -4718,6 +4782,38 @@ final class AppState {
 
             var ccHealthy = false
             if hasControlCenterPlistAccess {
+                let concealedLower = Set(plan.concealedBundleIDs.map { $0.lowercased() })
+                let alwaysShownBundles: Set<String>
+                if concealShown {
+                    alwaysShownBundles = []
+                } else {
+                    var allowed = knownThirdPartyMenuBarBundleIDs(excluding: concealedLower)
+                    for item in items where item.section == .alwaysShown && !item.bundleIdentifier.isEmpty {
+                        if !concealedLower.contains(item.bundleIdentifier.lowercased()) {
+                            allowed.insert(item.bundleIdentifier)
+                        }
+                    }
+                    for (key, sec) in settings.activeProfile.itemSections where sec == .alwaysShown {
+                        let bid = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
+                        if !bid.isEmpty && !concealedLower.contains(bid.lowercased()) {
+                            allowed.insert(bid)
+                        }
+                    }
+                    if displayMode == .hiddenExpandedInline {
+                        for item in items where item.section == .hidden && !item.bundleIdentifier.isEmpty {
+                            if !concealedLower.contains(item.bundleIdentifier.lowercased()) {
+                                allowed.insert(item.bundleIdentifier)
+                            }
+                        }
+                        for (key, sec) in settings.activeProfile.itemSections where sec == .hidden {
+                            let bid = MenuBarIdentityReconciler.bundleIdentifier(fromCanonicalID: key)
+                            if !bid.isEmpty && !concealedLower.contains(bid.lowercased()) {
+                                allowed.insert(bid)
+                            }
+                        }
+                    }
+                    alwaysShownBundles = allowed
+                }
                 var protected = NativeHidingPlanner.protectedBundleIDs
                 if let ownBid = Bundle.main.bundleIdentifier, !ownBid.isEmpty {
                     protected.insert(ownBid)
@@ -4730,7 +4826,7 @@ final class AppState {
                     protectedBundles: protected,
                     runningAppPathsByBundleLower: RunningAppCache.shared.appPathsByBundleLower,
                     runningAppExecutablePathsByBundleLower: RunningAppCache.shared.executablePathsByBundleLower,
-                    alwaysShownBundles: [],
+                    alwaysShownBundles: alwaysShownBundles,
                     extraTemporaryRevealBundles: concealShown ? [] : activeLaunchGlyphCaptureBundles(),
                     menuBarPrefs: systemMenuBarPrefs
                 )
@@ -4809,7 +4905,7 @@ final class AppState {
         if controlCenterVisibilityService.isActive || !controlCenterVisibilityService.activeConcealedBundleIDs.isEmpty {
             controlCenterVisibilityService.restoreAllAndDeactivate(
                 menuBarPrefs: systemMenuBarPrefs,
-                additionalForceAllowBundles: []
+                additionalForceAllowBundles: concealedOrManagedHiddenBundleIDs()
             )
         }
         controlCenterLastError = nil
@@ -4844,71 +4940,6 @@ final class AppState {
         }
     }
 
-    private func captureAndRecordFocusStateFromAX() async {
-        guard catalogService.hasAccessibilityPermission(prompt: false) else { return }
-        if Date().timeIntervalSince(lastExplicitFocusDeactivatedAt) < 6.5 {
-            lastObservedSystemFocusActive = false
-            lastObservedFocusTitle = ""
-            lastObservedFocusGlyph = nil
-            lastObservedFocusFallbackSymbol = "moon.fill"
-            syncFocusMirrorVisibility()
-            return
-        }
-        if let state = catalogService.readSystemFocusAXState() {
-            let nextTitle = !state.title.isEmpty ? state.title : state.description
-            if nextTitle != lastObservedFocusTitle {
-                lastObservedFocusGlyph = nil
-            }
-            lastObservedSystemFocusActive = true
-            lastObservedFocusTitle = nextTitle
-            lastObservedFocusFallbackSymbol = SystemFocusIconResolver.fallbackSymbolName(
-                title: state.title,
-                description: state.description
-            )
-            if (effectiveHidingEngine == .assessmentMode || nativeHidingService.isAssertionActive || isAnySnapshotUIOpen)
-                && lastObservedFocusGlyph == nil
-                && settings.enableScreenCaptureSnapshots
-                && isScreenRecordingGranted {
-                if let captured = await catalogService.captureSystemFocusGlyph(frame: state.frame) {
-                    lastObservedFocusGlyph = captured
-                }
-            }
-        } else {
-            lastObservedSystemFocusActive = false
-            lastObservedFocusTitle = ""
-            lastObservedFocusGlyph = nil
-            lastObservedFocusFallbackSymbol = "moon.fill"
-        }
-        syncFocusMirrorVisibility()
-    }
-
-    private func probeFocusBeforeActivatingAssertionIfNeeded(plan: NativeHidingPlan) {
-        guard !nativeHidingService.isAssertionActive,
-              plan.shouldRestrict else { return }
-        if let focusState = catalogService.readSystemFocusAXState() {
-            let nextTitle = !focusState.title.isEmpty ? focusState.title : focusState.description
-            if nextTitle != lastObservedFocusTitle {
-                lastObservedFocusGlyph = nil
-            }
-            lastObservedSystemFocusActive = true
-            lastObservedFocusTitle = nextTitle
-            lastObservedFocusFallbackSymbol = SystemFocusIconResolver.fallbackSymbolName(
-                title: focusState.title,
-                description: focusState.description
-            )
-            if lastObservedFocusGlyph == nil,
-               settings.enableScreenCaptureSnapshots,
-               let cached = catalogService.cachedFocusSnapshot() {
-                lastObservedFocusGlyph = cached
-            }
-        } else {
-            lastObservedSystemFocusActive = false
-            lastObservedFocusTitle = ""
-            lastObservedFocusGlyph = nil
-            lastObservedFocusFallbackSymbol = "moon.fill"
-        }
-    }
-
     private func allConcealableThirdPartyBundles(excludingTargetBundleID targetBundleID: String) -> Set<String> {
         let ownBid = Bundle.main.bundleIdentifier
         var conceal = Set<String>()
@@ -4918,12 +4949,14 @@ final class AppState {
         for bid in RunningAppCache.shared.bundleIDs where !bid.isEmpty && !bid.hasPrefix("com.apple.") {
             conceal.insert(bid)
         }
-        conceal.subtract(NativeHidingPlanner.protectedBundleIDs)
+        let protectedLower = Set(NativeHidingPlanner.protectedBundleIDs.map { $0.lowercased() })
+        conceal = conceal.filter { !protectedLower.contains($0.lowercased()) }
         if let ownBid, !ownBid.isEmpty {
-            conceal.remove(ownBid)
+            conceal = conceal.filter { $0.caseInsensitiveCompare(ownBid) != .orderedSame }
         }
         conceal = conceal.filter { bid in
-            bid != targetBundleID && !BundleIdentityMatcher.areRelated(bid, targetBundleID)
+            bid.caseInsensitiveCompare(targetBundleID) != .orderedSame
+                && !BundleIdentityMatcher.isDirectCompanionHelper(bid, targetBundleID)
         }
         return conceal
     }
@@ -4940,219 +4973,12 @@ final class AppState {
         if let ownBid = Bundle.main.bundleIdentifier, !ownBid.isEmpty {
             allowed.insert(ownBid)
         }
-        allowed.subtract(conceal)
+        let concealLower = Set(conceal.map { $0.lowercased() })
+        allowed = allowed.filter { !concealLower.contains($0.lowercased()) }
 
         activeActivationUsedSoloPeek = true
         nativeHidingService.setPeekOverride(allowedBundleIDs: allowed, concealedBundleIDs: conceal)
         return true
-    }
-
-    private func syncFocusMirrorVisibility() {
-        // Rely strictly on live observed Focus state (AX + CGWindowList + DND notifications);
-        // `com.apple.controlcenter` `FocusModes` (>0) stores the user preference (e.g. 18 = Show When Active),
-        // NOT whether Focus is currently ON, so OR-ing it kept the mirror icon stuck after turning Focus OFF.
-        let shouldShow = (effectiveHidingEngine == .assessmentMode || nativeHidingService.isAssertionActive)
-            && NativeAssessmentHidingService.isAvailable
-            && isNativeHidingCurrentlyActive
-            && lastObservedSystemFocusActive
-        let resolvedTooltip = lastObservedFocusTitle.isEmpty
-            ? l10n.focusMirrorTooltip
-            : "\(lastObservedFocusTitle) — \(l10n.focusMirrorTooltip)"
-        separatorEngine.setFocusMirrorVisible(
-            shouldShow,
-            icon: lastObservedFocusGlyph,
-            fallbackSymbolName: lastObservedFocusFallbackSymbol,
-            tooltip: resolvedTooltip
-        )
-    }
-
-    private func handleFocusMirrorClicked() {
-        focusMirrorSuspendTask?.cancel()
-        let lease = nativeHidingService.beginGlobalSuspension(reason: "focusMirrorReveal")
-        syncFocusMirrorVisibility()
-        focusMirrorSuspendTask = Task { @MainActor [weak self] in
-            defer {
-                self?.nativeHidingService.endGlobalSuspension(lease, triggerImmediateReconcile: false)
-                self?.syncNativeHidingIfNeeded()
-                self?.syncFocusMirrorVisibility()
-            }
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, let self else { return }
-            await self.refreshCatalog(captureSnapshots: false)
-            if let realFocus = self.items.first(where: { self.catalogService.isSystemFocusItem($0) }) {
-                _ = await self.reorderService.activateItem(
-                    realFocus,
-                    clickKind: .left,
-                    modifierFlags: [],
-                    defaultNewItemSection: self.settings.newItemsDefaultSection,
-                    catalog: self.catalogService,
-                    separatorEngine: self.separatorEngine,
-                    currentMode: self.displayMode
-                ) { _ in }
-            }
-            var sawPopover = false
-            for step in 0..<75 {
-                try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled else { return }
-                let popoverVisible = Self.isFocusPopoverWindowVisible()
-                if popoverVisible {
-                    sawPopover = true
-                } else if sawPopover && step >= 4 {
-                    break
-                } else if !sawPopover && step >= 19 {
-                    break
-                }
-            }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            await self.captureAndRecordFocusStateFromAX()
-            if self.lastObservedSystemFocusActive {
-                self.scheduleDelayedFocusOffVerificationIfNeeded()
-            } else {
-                self.delayedFocusOffVerificationTask?.cancel()
-            }
-        }
-    }
-
-    private func scheduleDelayedFocusOffVerificationIfNeeded() {
-        delayedFocusOffVerificationTask?.cancel()
-        guard lastObservedSystemFocusActive,
-              settings.useNativeMacOS27Hiding,
-              NativeAssessmentHidingService.isAvailable else {
-            return
-        }
-        delayedFocusOffVerificationTask = Task { @MainActor [weak self] in
-            // macOS keeps the dimmed Focus status item in the menu bar for ~3–6 seconds after turning Focus OFF.
-            // Re-check at 3.5s first, and if still observed, confirm once more at 8.0s total.
-            for delaySeconds in [3.5, 4.5] {
-                try? await Task.sleep(for: .seconds(delaySeconds))
-                guard !Task.isCancelled,
-                      let self,
-                      self.lastObservedSystemFocusActive,
-                      self.nativeHidingService.isAssertionActive,
-                      !self.isReordering,
-                      !self.isTemporarilyActivatingItem,
-                      !self.isBootstrappingHiddenGlyphs,
-                      !self.isProbingSystemFocus,
-                      self.displayMode != .allExpandedForOrganizing else {
-                    return
-                }
-                await self.probeSystemFocusStateAfterControlCenterInteraction(scheduleFollowUpIfActive: false)
-                if !self.lastObservedSystemFocusActive {
-                    return
-                }
-            }
-        }
-    }
-
-    private func probeSystemFocusStateAfterControlCenterInteraction(scheduleFollowUpIfActive: Bool = true) async {
-        guard settings.useNativeMacOS27Hiding,
-              NativeAssessmentHidingService.isAvailable,
-              nativeHidingService.isAssertionActive,
-              !isReordering,
-              !isTemporarilyActivatingItem,
-              !isBootstrappingHiddenGlyphs,
-              !isProbingSystemFocus,
-              displayMode != .allExpandedForOrganizing,
-              catalogService.hasAccessibilityPermission(prompt: false) else {
-            return
-        }
-        delayedFocusOffVerificationTask?.cancel()
-        isProbingSystemFocus = true
-        let coverToken = await nativeHidingService.beginVisibilityCover(maxDurationSeconds: 1.8)
-        let lease = nativeHidingService.beginGlobalSuspension(reason: "focusStateProbe")
-        var finishedCleanly = false
-        defer {
-            isProbingSystemFocus = false
-            if !finishedCleanly {
-                nativeHidingService.endGlobalSuspension(lease, triggerImmediateReconcile: false)
-                syncNativeHidingIfNeeded()
-                nativeHidingService.endVisibilityCover(coverToken)
-                syncFocusMirrorVisibility()
-            }
-        }
-        try? await Task.sleep(for: .milliseconds(120))
-
-        var resolvedState: MenuBarCatalogService.SystemFocusAXState?
-        for attempt in 0..<10 {
-            guard !Task.isCancelled else { break }
-            if let state = catalogService.readSystemFocusAXState(),
-               state.frame.width > 4,
-               ScreenMenuBarBounds.isOnscreen(state.frame) {
-                resolvedState = state
-                break
-            }
-            if attempt < 9 {
-                try? await Task.sleep(for: .milliseconds(60))
-            }
-        }
-
-        if !Task.isCancelled {
-            if let state = resolvedState {
-                // Allow Focus icon fade-in to settle to full opacity before capturing behind our visibility cover.
-                try? await Task.sleep(for: .milliseconds(80))
-                if !Task.isCancelled {
-                    let nextTitle = !state.title.isEmpty ? state.title : state.description
-                    if nextTitle != lastObservedFocusTitle {
-                        lastObservedFocusGlyph = nil
-                    }
-                    lastObservedSystemFocusActive = true
-                    lastObservedFocusTitle = nextTitle
-                    lastObservedFocusFallbackSymbol = SystemFocusIconResolver.fallbackSymbolName(
-                        title: state.title,
-                        description: state.description
-                    )
-                    if settings.enableScreenCaptureSnapshots && isScreenRecordingGranted {
-                        if let captured = await catalogService.captureSystemFocusGlyph(frame: state.frame) {
-                            lastObservedFocusGlyph = captured
-                        }
-                    }
-                }
-            } else {
-                lastObservedSystemFocusActive = false
-                lastObservedFocusTitle = ""
-                lastObservedFocusGlyph = nil
-                lastObservedFocusFallbackSymbol = "moon.fill"
-            }
-            syncFocusMirrorVisibility()
-        }
-
-        nativeHidingService.endGlobalSuspension(lease, triggerImmediateReconcile: false)
-        syncNativeHidingIfNeeded()
-        try? await Task.sleep(for: .milliseconds(90))
-        nativeHidingService.endVisibilityCover(coverToken)
-        syncFocusMirrorVisibility()
-        finishedCleanly = true
-
-        if scheduleFollowUpIfActive && lastObservedSystemFocusActive {
-            scheduleDelayedFocusOffVerificationIfNeeded()
-        }
-    }
-
-    private nonisolated static func isFocusPopoverWindowVisible() -> Bool {
-        var ccPIDs = Set<Int32>()
-        for bid in ["com.apple.controlcenter", "com.apple.MenuBarAgent", "com.apple.Focus"] {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
-                ccPIDs.insert(app.processIdentifier)
-            }
-        }
-        guard !ccPIDs.isEmpty,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        for win in list {
-            guard let pid = win[kCGWindowOwnerPID as String] as? Int32,
-                  ccPIDs.contains(pid),
-                  let dict = win[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary),
-                  bounds.width >= 100,
-                  bounds.height >= 70,
-                  bounds.minY >= 20 else {
-                continue
-            }
-            return true
-        }
-        return false
     }
 
     func refreshSnapshots() {
@@ -5240,8 +5066,8 @@ final class AppState {
         Task {
             let ok = await subMenuIndexer.performAction(nodeID: node.id)
             if !ok, let parent = items.first(where: { $0.key.canonicalID == node.itemCanonicalID }) {
-                activateItem(parent)
-                try? await Task.sleep(for: .milliseconds(320))
+                _ = await activateItemWaitingForClick(parent)
+                try? await Task.sleep(for: .milliseconds(240))
                 await refreshSubMenuIndex(force: true)
                 _ = await subMenuIndexer.performAction(nodeID: node.id)
             }
@@ -5287,168 +5113,6 @@ final class AppState {
             settings.enabledToppings.remove(topping)
         }
         saveSettings()
-    }
-
-    func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "douhuabar" else { return }
-        let host = url.host?.lowercased() ?? ""
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let queryDict = Dictionary(
-            (components?.queryItems ?? []).compactMap { item -> (String, String)? in
-                guard let v = item.value else { return nil }
-                return (item.name, v)
-            },
-            uniquingKeysWith: { _, new in new }
-        )
-
-        switch host {
-        case "toggle":
-            toggleFloatingBar()
-        case "collapse":
-            setDisplayMode(.collapsed)
-        case "expand":
-            setDisplayMode(.hiddenExpandedInline)
-        case "activate":
-            let targetID = queryDict["id"] ?? ""
-            let targetBundle = queryDict["bundle"] ?? ""
-            let clickKind: MenuBarClickKind = (queryDict["click"]?.lowercased() == "right") ? .right : .left
-            let match: MenuBarItemSnapshot? = {
-                if !targetID.isEmpty,
-                   let exact = items.first(where: { $0.key.canonicalID == targetID }) {
-                    return exact
-                }
-                if !targetBundle.isEmpty {
-                    return items.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(targetBundle) == .orderedSame })
-                        ?? items.first(where: { BundleIdentityMatcher.areRelated($0.bundleIdentifier, targetBundle) })
-                }
-                return nil
-            }()
-            if let match, confirmURLAction(l10n.urlActionActivate(match.displayName)) {
-                activateItem(match, clickKind: clickKind)
-            }
-        case "command":
-            onRequestToggleCommandBar?()
-        case "settings":
-            onRequestOpenSettings?()
-        case "organize":
-            if confirmURLAction(l10n.urlActionToggleOrganize) {
-                toggleOrganizeMode()
-            }
-        case "focus":
-            switch queryDict["state"]?.lowercased() {
-            case "on":
-                if !isFocusModeActive { toggleFocusMode() }
-            case "off":
-                if isFocusModeActive { toggleFocusMode() }
-            default:
-                toggleFocusMode()
-            }
-        case "closewindows":
-            isFloatingBarOpenedByShowForUpdates = false
-            onRequestHideFloatingBar?()
-            isFloatingBarVisible = false
-            onRequestCloseManagementWindows?()
-        case "reset":
-            if confirmURLAction(l10n.urlActionReset) {
-                resetMenuBarVisibility()
-            }
-        case "dumpcatalog":
-            guard confirmURLAction(l10n.urlActionDumpCatalog) else { return }
-            struct DumpRow: Codable {
-                let canonicalID: String
-                let displayName: String
-                let bundleIdentifier: String
-                let pid: Int32
-                let section: String
-                let isOffscreen: Bool
-                let hasLiveSnapshot: Bool
-            }
-            let rows = items.map { item in
-                DumpRow(
-                    canonicalID: item.key.canonicalID,
-                    displayName: item.displayName,
-                    bundleIdentifier: item.bundleIdentifier,
-                    pid: item.pid,
-                    section: item.section.rawValue,
-                    isOffscreen: item.isOffscreen,
-                    hasLiveSnapshot: liveSnapshotIfAvailable(for: item) != nil
-                )
-            }
-            let outURL = store.fileURL.deletingLastPathComponent()
-                .appendingPathComponent("runtimeCatalogSnapshot.json", isDirectory: false)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            if let data = try? encoder.encode(rows) {
-                try? data.write(to: outURL, options: .atomic)
-            }
-        case "diagnostics":
-            switch queryDict["action"]?.lowercased() ?? "export" {
-            case "start", "on", "enable":
-                if confirmURLAction(l10n.urlActionDiagnosticsStart) {
-                    setDiagnosticCaptureEnabled(true)
-                }
-            case "stop", "off", "disable":
-                if confirmURLAction(l10n.urlActionDiagnosticsStop) {
-                    setDiagnosticCaptureEnabled(false)
-                }
-            case "clear":
-                if confirmURLAction(l10n.urlActionClearLogs) {
-                    clearDiagnosticLogs()
-                }
-            case "open":
-                openDiagnosticLogsDirectory()
-            default:
-                guard confirmURLAction(l10n.urlActionDiagnosticsExport) else { return }
-                let targetURL = DiagnosticService.defaultExportZipURL(
-                    logsDirectoryURL: DiagnosticRecorder.shared.logsDirectoryURL
-                )
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    _ = await self.exportDiagnosticBundle(to: targetURL)
-                }
-            }
-        case "quit":
-            if confirmURLAction(l10n.urlActionQuit) {
-                requestExplicitQuit()
-            }
-        case "preset":
-            if let name = queryDict["name"],
-               let match = settings.profiles.first(where: { $0.name.localizedCaseInsensitiveContains(name) }),
-               confirmURLAction("\(l10n.urlActionSwitchProfile): \(match.name)") {
-                switchProfile(to: match.id)
-            }
-        case "notify":
-            if settings.enabledToppings.contains(.aiAgentHub) {
-                if let dismissID = queryDict["dismiss"] {
-                    toppingsService.dismissAgentStatus(id: dismissID)
-                } else {
-                    let entry = AgentStatusEntry(
-                        id: queryDict["id"] ?? UUID().uuidString,
-                        source: queryDict["source"] ?? "Agent",
-                        state: queryDict["state"] ?? "running",
-                        title: queryDict["title"] ?? "Task running",
-                        focusBundle: ""
-                    )
-                    toppingsService.upsertAgentStatus(entry, notifyUser: true, allowExternalFocusBundle: false)
-                }
-                onRequestSyncToppingsIsland?()
-            }
-        default:
-            onRequestOpenSettings?()
-        }
-    }
-
-    private func confirmURLAction(_ name: String) -> Bool {
-        guard !isConfirmingURLAction else { return false }
-        isConfirmingURLAction = true
-        defer { isConfirmingURLAction = false }
-
-        let alert = NSAlert()
-        alert.messageText = l10n.urlConfirmTitle(name)
-        alert.addButton(withTitle: l10n.cancelBtn)
-        alert.addButton(withTitle: l10n.allowBtn)
-        NSApp.activate()
-        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func registerHotkeys() {
@@ -5512,24 +5176,19 @@ final class AppState {
             return
         }
 
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let geometry = effectiveLeftBarrierAndScreenMaxX()
+        let effectiveLeftBarrier = geometry.leftBarrierX ?? Double(screen?.frame.minX ?? 0.0)
+        let sawNativeOverflow = catalogService.lastScanSawOverflowIndicator
+
         if displayMode == .collapsed {
             setTemporaryAppMenusHidden(false)
-            let screen = NSScreen.main ?? NSScreen.screens.first
-            let notchRightBarrier = screen?.auxiliaryTopRightArea.map { Double($0.minX) } ?? 0.0
-            let leftMenuEdge = catalogService.frontmostAppMenuRightEdge().map { Double($0) } ?? 0.0
-            let effectiveLeftBarrier = max(leftMenuEdge, notchRightBarrier)
             if automaticOverflowBundleIDs.isEmpty && isOverflowCollapsed && effectiveLeftBarrier + 220.0 < (boundaries.mainToggleMinX ?? 9999) {
                 isOverflowCollapsed = false
                 preOverflowMode = nil
             }
             return
         }
-
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let notchRightBarrier = screen?.auxiliaryTopRightArea.map { Double($0.minX) } ?? 0.0
-        let leftMenuEdge = catalogService.frontmostAppMenuRightEdge().map { Double($0) } ?? 0.0
-        let effectiveLeftBarrier = max(leftMenuEdge, notchRightBarrier)
-        let sawNativeOverflow = catalogService.lastScanSawOverflowIndicator
 
         let visibleItems = items.filter { !$0.isOffscreen && ScreenMenuBarBounds.isOnscreen($0.bounds) }
         let leftmostVisible = visibleItems.map(\.bounds.x).min() ?? boundaries.mainToggleMinX ?? 9999
@@ -5538,7 +5197,7 @@ final class AppState {
             // While organizing all items, automatically hide frontmost app's left menus (Ice pattern)
             // instead of collapsing out from under the user.
             if !isSettingsWindowOpen && !isOnboardingWindowOpen {
-                let nearCollision = (effectiveLeftBarrier > 20 && leftmostVisible <= effectiveLeftBarrier + 24.0) || sawNativeOverflow
+                let nearCollision = (geometry.leftBarrierX != nil && leftmostVisible <= effectiveLeftBarrier + 24.0) || sawNativeOverflow
                 setTemporaryAppMenusHidden(nearCollision)
             } else {
                 setTemporaryAppMenusHidden(false)
@@ -5551,6 +5210,25 @@ final class AppState {
         setTemporaryAppMenusHidden(false)
     }
 
+    private func cancelShowForUpdatesReveal(restoreHiding: Bool) {
+        showForUpdatesGeneration &+= 1
+        showForUpdatesTask?.cancel()
+        showForUpdatesTask = nil
+        let hadLease = (showForUpdatesNativeLease != nil || showForUpdatesCCLease != nil)
+        if let nativeLease = showForUpdatesNativeLease {
+            showForUpdatesNativeLease = nil
+            nativeHidingService.endGlobalSuspension(nativeLease, triggerImmediateReconcile: false)
+        }
+        if let ccLease = showForUpdatesCCLease {
+            showForUpdatesCCLease = nil
+            controlCenterVisibilityService.endGlobalSuspension(ccLease, triggerImmediateReconcile: false)
+        }
+        if restoreHiding && hadLease && displayMode == .collapsed {
+            syncNativeHidingIfNeeded()
+            separatorEngine.applyMode(.collapsed)
+        }
+    }
+
     private func handleShowForUpdates(changedItems: [MenuBarItemSnapshot]) {
         guard !isBootstrappingHiddenGlyphs else { return }
         DiagnosticRecorder.shared.record(
@@ -5561,21 +5239,29 @@ final class AppState {
                 "changedItems": changedItems.map { "\($0.key.canonicalID) (title=\($0.axTitle))" }.joined(separator: ", ")
             ]
         )
+        showForUpdatesGeneration &+= 1
+        let expectedGen = showForUpdatesGeneration
         showForUpdatesTask?.cancel()
-        var nativeLease: UUID?
-        var ccLease: UUID?
+
         if settings.activeProfile.preferFloatingBar {
+            if showForUpdatesNativeLease != nil || showForUpdatesCCLease != nil {
+                cancelShowForUpdatesReveal(restoreHiding: false)
+            }
             if !isFloatingBarVisible {
                 isFloatingBarOpenedByShowForUpdates = true
                 onRequestShowFloatingBar?()
                 isFloatingBarVisible = true
             }
-        } else if effectiveHidingEngine == .assessmentMode && nativeHidingService.isAssertionActive {
-            nativeLease = nativeHidingService.beginGlobalSuspension(reason: "showForUpdates")
+        } else if effectiveHidingEngine == .assessmentMode {
+            if showForUpdatesNativeLease == nil && nativeHidingService.isAssertionActive {
+                showForUpdatesNativeLease = nativeHidingService.beginGlobalSuspension(reason: "showForUpdates")
+            }
             separatorEngine.isNativeHidingActive = false
             separatorEngine.applyMode(.hiddenExpandedInline)
-        } else if effectiveHidingEngine == .controlCenterNative && controlCenterVisibilityService.isActive {
-            ccLease = controlCenterVisibilityService.beginGlobalSuspension(reason: "showForUpdates")
+        } else if effectiveHidingEngine == .controlCenterNative {
+            if showForUpdatesCCLease == nil && controlCenterVisibilityService.isActive {
+                showForUpdatesCCLease = controlCenterVisibilityService.beginGlobalSuspension(reason: "showForUpdates")
+            }
             separatorEngine.isNativeHidingActive = false
             separatorEngine.applyMode(.hiddenExpandedInline)
         } else {
@@ -5583,22 +5269,14 @@ final class AppState {
         }
 
         let duration = max(2.0, settings.showForUpdates.revealSeconds)
-        let activeLease = nativeLease
-        let activeCCLease = ccLease
-        showForUpdatesTask = Task {
+        showForUpdatesTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(duration))
-            guard !Task.isCancelled else {
-                if let activeLease {
-                    self.nativeHidingService.endGlobalSuspension(activeLease)
-                }
-                if let activeCCLease {
-                    self.controlCenterVisibilityService.endGlobalSuspension(activeCCLease)
-                }
-                if activeLease != nil || activeCCLease != nil {
-                    self.syncNativeHidingIfNeeded()
-                }
+            guard !Task.isCancelled,
+                  let self,
+                  self.showForUpdatesGeneration == expectedGen else {
                 return
             }
+            self.showForUpdatesTask = nil
             if self.settings.activeProfile.preferFloatingBar {
                 if self.isFloatingBarOpenedByShowForUpdates {
                     self.isFloatingBarOpenedByShowForUpdates = false
@@ -5606,16 +5284,7 @@ final class AppState {
                     self.isFloatingBarVisible = false
                 }
             } else {
-                if let activeLease {
-                    self.nativeHidingService.endGlobalSuspension(activeLease)
-                }
-                if let activeCCLease {
-                    self.controlCenterVisibilityService.endGlobalSuspension(activeCCLease)
-                }
-                if self.displayMode == .collapsed {
-                    self.syncNativeHidingIfNeeded()
-                    self.separatorEngine.applyMode(.collapsed)
-                }
+                self.cancelShowForUpdatesReveal(restoreHiding: true)
             }
         }
     }
@@ -6212,9 +5881,10 @@ final class AppState {
                 let needsWatchedUpdatesPoll = !previewVisible
                     && settings.showForUpdates.isEnabled
                     && displayMode == .collapsed
+                let strategy = platformStrategy
                 let sleepStepMs = (needsFocusBannerWatch || previewVisible)
                     ? 5000
-                    : (needsWatchedUpdatesPoll ? 15000 : 60000)
+                    : (needsWatchedUpdatesPoll ? 15000 : strategy.idleFullScanIntervalMs)
 
                 try? await Task.sleep(for: .milliseconds(sleepStepMs))
                 guard !Task.isCancelled else { break }
@@ -6243,7 +5913,7 @@ final class AppState {
                     sawFocusBannerPreviously = false
                 }
 
-                let targetFullIntervalMs = previewVisible ? 5000 : 60000
+                let targetFullIntervalMs = previewVisible ? 5000 : strategy.idleFullScanIntervalMs
                 let shouldRunFullScan = (previewVisible ? elapsedMs : fullCatalogElapsedMs) >= targetFullIntervalMs
                 if !shouldRunFullScan {
                     if needsWatchedUpdatesPoll
@@ -6284,160 +5954,6 @@ final class AppState {
                     await refreshCatalog(captureSnapshots: needsSnapshotRefresh, isPeriodicIdleTick: true)
                 }
             }
-        }
-    }
-
-    // MARK: - Diagnostic Capture & Bug-Report Export
-
-    func refreshDiagnosticCaptureStatus() {
-        diagnosticCaptureStatus = DiagnosticRecorder.shared.currentStatus()
-    }
-
-    func setDiagnosticCaptureEnabled(_ enabled: Bool) {
-        if settings.diagnosticCaptureEnabled != enabled {
-            settings.diagnosticCaptureEnabled = enabled
-            saveSettings()
-        }
-        DiagnosticRecorder.shared.setEnabled(enabled, persistToDefaults: true)
-        refreshDiagnosticCaptureStatus()
-    }
-
-    func clearDiagnosticLogs() {
-        DiagnosticRecorder.shared.clearAll()
-        refreshDiagnosticCaptureStatus()
-        statusBannerMessage = l10n.diagClearedBanner
-    }
-
-    func openDiagnosticLogsDirectory() {
-        let dir = DiagnosticRecorder.shared.logsDirectoryURL
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(dir)
-    }
-
-    func exportDiagnosticBundle(to destinationURL: URL) async -> Result<URL, Error> {
-        guard !isExportingDiagnostics else {
-            return .failure(DiagnosticExportError.zipMissing)
-        }
-        isExportingDiagnostics = true
-        defer {
-            isExportingDiagnostics = false
-            refreshDiagnosticCaptureStatus()
-        }
-
-        let payload = DiagnosticService.collectPayload(
-            from: self,
-            includeRawMenuTitles: includeRawMenuTitlesInDiagnostics
-        )
-        do {
-            let exportedURL = try await DiagnosticService.writeAndZip(
-                payload: payload,
-                destinationZipURL: destinationURL
-            )
-            DiagnosticRecorder.shared.record(
-                .export,
-                "Diagnostic bundle exported",
-                metadata: [
-                    "file": exportedURL.lastPathComponent,
-                    "catalogItems": "\(payload.catalogItems.count)",
-                    "rawWindows": "\(payload.rawWindows.count)",
-                    "axProcesses": "\(payload.rawAXExtras.count)"
-                ]
-            )
-            statusBannerMessage = l10n.diagExportSuccessBanner(exportedURL.lastPathComponent)
-            return .success(exportedURL)
-        } catch {
-            DiagnosticRecorder.shared.record(
-                .export,
-                level: .error,
-                "Diagnostic bundle export failed",
-                metadata: ["error": error.localizedDescription]
-            )
-            statusBannerMessage = l10n.diagExportFailedBanner(error.localizedDescription)
-            return .failure(error)
-        }
-    }
-
-    func buildDiagnosticRuntimeState(isoFormatter: ISO8601DateFormatter) -> DiagnosticRuntimeState {
-        let geometry = effectiveLeftBarrierAndScreenMaxX()
-        let activeProfile = settings.activeProfile
-        return DiagnosticRuntimeState(
-            isAccessibilityGranted: catalogService.hasAccessibilityPermission(prompt: false),
-            isScreenRecordingPreflightGranted: CGPreflightScreenCaptureAccess(),
-            isAppStateScreenRecordingGranted: isScreenRecordingGranted,
-            hasMenuBarPlistAccess: systemMenuBarPrefs.hasMenuBarPlistBookmark,
-            hasControlCenterPlistAccess: controlCenterVisibilityService.hasControlCenterPlistAccess,
-            configuredHidingEngine: settings.hidingEngine.rawValue,
-            effectiveHidingEngine: effectiveHidingEngine.rawValue,
-            separatorIsNativeHidingActive: separatorEngine.isNativeHidingActive,
-            separatorIsPhysicallyCollapsed: separatorEngine.isPhysicallyCollapsed,
-            displayMode: "\(displayMode)",
-            isFloatingBarVisible: isFloatingBarVisible,
-            isMenuBarDark: isMenuBarDark,
-            isSystemOverflowDetected: isSystemOverflowDetected,
-            lastScanSawOverflowIndicator: catalogService.lastScanSawOverflowIndicator,
-            lastOverflowIsExpanded: catalogService.lastOverflowIsExpanded,
-            lastOverflowIndicatorMinX: catalogService.lastOverflowIndicatorMinX,
-            automaticOverflowBundleIDs: automaticOverflowBundleIDs.sorted(),
-            effectiveNotchFloorX: effectiveNotchFloorX(for: nil),
-            leftBarrierX: geometry.leftBarrierX,
-            screenMaxX: geometry.screenMaxX,
-            separatorBoundaries: DiagnosticDividerBoundaries(separatorEngine.currentBoundaries()),
-            ownStatusWindowNumbers: separatorEngine.ownStatusWindowNumbers().sorted(),
-            disabledSystemItemsCount: disabledSystemItems.count,
-            trailingPreferredPositionsCount: trailingPreferredPositionsCount,
-            lastScanDateISO8601: lastScanDate.map { isoFormatter.string(from: $0) },
-            assessmentEngine: nativeHidingService.diagnosticSnapshot(),
-            controlCenterEngine: controlCenterVisibilityService.diagnosticSnapshot(),
-            focusSyncState: DiagnosticFocusSyncState(
-                isFocusModeActive: isFocusModeActive,
-                lastObservedSystemFocusActive: lastObservedSystemFocusActive,
-                lastObservedFocusTitle: lastObservedFocusTitle,
-                lastObservedFocusFallbackSymbol: lastObservedFocusFallbackSymbol,
-                hasFocusGlyph: lastObservedFocusGlyph != nil
-            ),
-            activeProfile: DiagnosticProfileSummary(
-                id: activeProfile.id.uuidString,
-                name: activeProfile.name,
-                autoCollapseEnabled: activeProfile.autoCollapseEnabled,
-                autoCollapseDelay: activeProfile.autoCollapseDelay,
-                itemRuleCount: activeProfile.itemSections.count,
-                itemOrderCount: activeProfile.itemOrder.count,
-                groupCount: activeProfile.groups.count
-            )
-        )
-    }
-
-    func buildDiagnosticCatalogEntries() -> [DiagnosticCatalogEntry] {
-        items.map { item in
-            let snap = liveSnapshotIfAvailable(for: item)
-            let liveRect = item.windowID > 0
-                ? MenuBarReorderService.liveWindowBounds(for: item.windowID).map { CodableRect($0) }
-                : nil
-            return DiagnosticCatalogEntry(
-                canonicalID: item.key.canonicalID,
-                displayName: item.displayName,
-                ownerName: item.ownerName,
-                bundleIdentifier: item.bundleIdentifier,
-                pid: item.pid,
-                windowID: item.windowID,
-                section: item.section.rawValue,
-                isSystemItem: item.isSystemItem,
-                isOffscreen: item.isOffscreen,
-                isMovable: item.isMovable,
-                bounds: item.bounds,
-                liveWindowBounds: liveRect,
-                hasLiveSnapshot: snap != nil,
-                snapshotWidth: snap.map { Double($0.size.width) },
-                snapshotHeight: snap.map { Double($0.size.height) },
-                clickCount: settings.itemClickCounts[item.key.canonicalID] ?? 0,
-                axTitle: DiagnosticPrivacyRedactor.redactPaths(in: item.axTitle),
-                axDescription: DiagnosticPrivacyRedactor.redactPaths(in: item.axDescription),
-                axIdentifier: item.key.axIdentifier,
-                compatRequiresAssertionSuspension: AppCompatibilityRegistry.requiresAssertionSuspensionToReveal(bundleID: item.bundleIdentifier),
-                compatPrefersPhysicalHIDClick: AppCompatibilityRegistry.prefersPhysicalHIDClick(bundleID: item.bundleIdentifier),
-                compatIsMultiSlotStatusApp: AppCompatibilityRegistry.isMultiSlotStatusApp(bundleID: item.bundleIdentifier),
-                compatShouldAvoidAutoYieldInOverflow: AppCompatibilityRegistry.shouldAvoidAutoYieldInOverflow(bundleID: item.bundleIdentifier)
-            )
         }
     }
 }

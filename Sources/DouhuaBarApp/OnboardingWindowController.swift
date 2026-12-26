@@ -2,11 +2,21 @@ import AppKit
 import SwiftUI
 import DouhuaBarCore
 
+@MainActor
+@Observable
+private final class OnboardingWizardModel {
+    var step: Int
+    init(step: Int) {
+        self.step = step
+    }
+}
+
 /// 4-step Bartender 7 inspired macOS 27 Liquid Glass welcome & permissions wizard.
 @MainActor
 final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private weak var appState: AppState?
+    private let wizardModel = OnboardingWizardModel(step: 0)
 
     init(appState: AppState) {
         self.appState = appState
@@ -16,6 +26,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         guard let appState else { return }
         appState.setOnboardingWindowOpen(true)
 
+        let targetStep = (appState.settings.hasCompletedOnboarding && !appState.isAccessibilityGranted) ? 3 : 0
+        wizardModel.step = targetStep
+
         if let window {
             window.title = "Douhua Bar"
             NSApp.activate(ignoringOtherApps: true)
@@ -24,10 +37,9 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let initialStep = (appState.settings.hasCompletedOnboarding && !appState.isAccessibilityGranted) ? 3 : 0
         let rootView = OnboardingWizardView(
             appState: appState,
-            initialStep: initialStep,
+            wizardModel: wizardModel,
             hostWindowProvider: { [weak self] in self?.window },
             onCompleted: { [weak self] in
                 appState.settings.hasCompletedOnboarding = true
@@ -74,24 +86,15 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
 
 private struct OnboardingWizardView: View {
     @Bindable var appState: AppState
-    var initialStep: Int = 0
+    @Bindable var wizardModel: OnboardingWizardModel
     var hostWindowProvider: () -> NSWindow?
     var onCompleted: () -> Void
 
-    @State private var step: Int = 0
     @State private var permPollTask: Task<Void, Never>?
 
-    init(
-        appState: AppState,
-        initialStep: Int = 0,
-        hostWindowProvider: @escaping () -> NSWindow? = { nil },
-        onCompleted: @escaping () -> Void
-    ) {
-        self.appState = appState
-        self.initialStep = initialStep
-        self.hostWindowProvider = hostWindowProvider
-        self.onCompleted = onCompleted
-        self._step = State(initialValue: initialStep)
+    private var step: Int {
+        get { wizardModel.step }
+        nonmutating set { wizardModel.step = newValue }
     }
 
     var body: some View {

@@ -32,6 +32,7 @@ final class FloatingBarController {
     private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var appSwitchObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
     private weak var appState: AppState?
     private let uiState = FloatingBarUIState()
 
@@ -43,6 +44,24 @@ final class FloatingBarController {
 
     init(appState: AppState) {
         self.appState = appState
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel, panel.isVisible, let appState = self.appState else {
+                    return
+                }
+                self.positionPanel(panel, appState: appState, animated: false)
+            }
+        }
+    }
+
+    deinit {
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
     }
 
     var isPointerInside: Bool {
@@ -214,12 +233,18 @@ final class FloatingBarController {
 
     private func positionPanel(_ panel: NSPanel, appState: AppState, animated: Bool) {
         let rawAnchor = appState.separatorEngine.mainToggleItem?.button?.window?.frame
-        let anchorFrame: CGRect? = (appState.settings.hideMainStatusIcon || (rawAnchor?.maxX ?? 0) < 80 || (rawAnchor?.width ?? 0) < 2)
-            ? nil
-            : rawAnchor
-        let targetScreen = anchorFrame.flatMap { rect in
-            NSScreen.screens.first(where: { $0.frame.intersects(rect) })
-        } ?? NSScreen.main ?? NSScreen.screens.first
+        let anchorScreen = rawAnchor.flatMap { ScreenMenuBarBounds.appKitScreen(forAppKitRect: $0) }
+        let anchorFrame: CGRect? = {
+            guard !appState.settings.hideMainStatusIcon,
+                  let rawAnchor,
+                  let anchorScreen,
+                  rawAnchor.width >= 2,
+                  rawAnchor.maxX >= anchorScreen.frame.minX + 40 else {
+                return nil
+            }
+            return rawAnchor
+        }()
+        let targetScreen = anchorScreen ?? NSScreen.main ?? NSScreen.screens.first
 
         guard let screen = targetScreen else { return }
 

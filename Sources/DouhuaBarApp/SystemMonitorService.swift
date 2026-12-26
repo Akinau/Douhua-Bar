@@ -259,7 +259,11 @@ final class SystemMonitorService {
         // tracks both regular launches/terminations and background LSUIElement menu bar agents.
         knownRunningPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
         notifiedLaunchPIDs = knownRunningPIDs
-        if !NativeAssessmentHidingService.isAvailable {
+        let strategy = MenuBarPlatformStrategy.resolve(
+            osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+            isMenuBarClientCoreAvailable: NativeAssessmentHidingService.isAvailable
+        )
+        if strategy.shouldMonitorLayer25WindowList {
             lastMenuBarWindowSignature = Self.currentMenuBarWindowIDs()
         }
 
@@ -324,7 +328,7 @@ final class SystemMonitorService {
 
         // Ultra-lightweight layer-25 CGWindowID diff watch (Ice cacheItemsIfNeeded pattern):
         // needed only on legacy macOS where third-party status items still expose per-item layer-25 windows.
-        if !NativeAssessmentHidingService.isAvailable {
+        if strategy.shouldMonitorLayer25WindowList {
             let watchTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -516,32 +520,37 @@ final class SystemMonitorService {
     }
 
     /// Hover trigger fires tightly over Douhua Bar's own status icon (±4pt tolerance),
-    /// or the right status-item zone excluding Clock/ControlCenter when the main status icon is hidden.
+    /// mirroring its right-edge offset on secondary displays so multi-monitor hover works cleanly.
     private func isPointNearHoverTarget(_ point: NSPoint) -> Bool {
-        guard isPointInRightMenuBarArea(point) else { return false }
-        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, ScreenMenuBarBounds.isOnscreen(anchor) {
-            return point.x >= anchor.minX - 4 && point.x <= anchor.maxX + 4
-        }
-        if hideMainStatusIcon,
-           let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main {
-            let minX = max(screen.frame.midX, screen.frame.maxX - 420.0)
-            let maxX = screen.frame.maxX - 185.0
-            return point.x >= minX && point.x <= maxX
-        }
-        return false
+        isPointNearStatusTriggerTarget(point, tolerance: 4.0)
     }
 
     /// Scroll trigger fires near Douhua Bar's own status icon (±18pt) instead of across the entire right half
     /// of the menu bar, preventing accidental reveals while scrolling near unrelated menu bar items.
     private func isPointNearScrollTarget(_ point: NSPoint) -> Bool {
-        guard isPointInRightMenuBarArea(point) else { return false }
-        if !hideMainStatusIcon, let anchor = mainToggleFrameProvider?(), anchor.width > 2, ScreenMenuBarBounds.isOnscreen(anchor) {
-            return point.x >= anchor.minX - 18 && point.x <= anchor.maxX + 18
+        isPointNearStatusTriggerTarget(point, tolerance: 18.0)
+    }
+
+    private func isPointNearStatusTriggerTarget(_ point: NSPoint, tolerance: CGFloat) -> Bool {
+        guard isPointInRightMenuBarArea(point),
+              let pointerScreen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) else {
+            return false
         }
-        if hideMainStatusIcon,
-           let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? NSScreen.main {
-            let minX = max(screen.frame.midX, screen.frame.maxX - 420.0)
-            let maxX = screen.frame.maxX - 185.0
+        if !hideMainStatusIcon,
+           let anchor = mainToggleFrameProvider?(),
+           let anchorScreen = ScreenMenuBarBounds.appKitScreen(forAppKitRect: anchor) {
+            if anchorScreen == pointerScreen {
+                return point.x >= anchor.minX - tolerance && point.x <= anchor.maxX + tolerance
+            }
+            let offsetFromRight = anchorScreen.frame.maxX - anchor.midX
+            let mirroredMidX = pointerScreen.frame.maxX - offsetFromRight
+            let halfSpan = anchor.width * 0.5 + tolerance
+            guard mirroredMidX > pointerScreen.frame.midX - 40 else { return false }
+            return point.x >= mirroredMidX - halfSpan && point.x <= mirroredMidX + halfSpan
+        }
+        if hideMainStatusIcon {
+            let minX = max(pointerScreen.frame.midX, pointerScreen.frame.maxX - 420.0)
+            let maxX = pointerScreen.frame.maxX - 185.0
             return point.x >= minX && point.x <= maxX
         }
         return false
